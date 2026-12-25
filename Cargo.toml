@@ -1,0 +1,3 @@
+[workspace]
+resolver = "3"
+members = ["packages/moxyd_core", "packages/moxyd_proxy", "packages/moxyd_storage"]

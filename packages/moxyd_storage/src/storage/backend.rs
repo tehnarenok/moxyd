@@ -1,0 +1,227 @@
+use std::{io, ops::Range, path::Path};
+
+use futures::{StreamExt, TryStreamExt, stream};
+use opendal::{
+    EntryMode, Metadata, Operator, Writer,
+    layers::{RetryLayer, TimeoutLayer},
+    services::{Fs, S3},
+};
+
+use super::read::StoredStream;
+use crate::{
+    config::{BackendConfig, S3Config},
+    constants::{
+        CHECK_TIMEOUT, DEFAULT_REGION, FS_PART_SIZE, S3_IO_TIMEOUT, S3_PART_SIZE, S3_STAT_TIMEOUT,
+        TMP_DIR,
+    },
+    error::{BoxError, Error, Result},
+};
+
+/// One configured storage.
+#[derive(Clone)]
+pub struct Backend {
+    operator: Operator,
+    /// Filesystem only: removes folders without retries. A folder that is not
+    /// empty is expected there, but OpenDAL treats that error as temporary.
+    dirs: Option<Operator>,
+    part_size: usize,
+    /// Empty or ends with `/`.
+    pub prefix: String,
+}
+
+impl Backend {
+    pub fn new(name: &str, config: &BackendConfig) -> Result<Self> {
+        let fail = |reason: &dyn std::fmt::Display| {
+            Error::InvalidConfig(format!("storage {name:?}: {reason}"))
+        };
+
+        let (operator, prefix, part_size) = match config {
+            BackendConfig::S3(config) => (s3(config), &config.prefix, S3_PART_SIZE),
+            BackendConfig::Fs(config) => {
+                let path = fs_root(&config.path).map_err(|reason| fail(&reason))?;
+                (fs(path), &config.prefix, FS_PART_SIZE)
+            }
+        };
+        let operator = operator.map_err(|err| fail(&err))?;
+
+        Ok(Self {
+            dirs: matches!(config, BackendConfig::Fs(_)).then(|| operator.clone()),
+            operator: operator.layer(RetryLayer::new().with_jitter()),
+            part_size,
+            prefix: normalize_prefix(prefix.as_deref().unwrap_or_default())
+                .ok_or_else(|| fail(&"invalid prefix"))?,
+        })
+    }
+
+    /// Lists one entry under the prefix. OpenDAL's own `check` lists the root,
+    /// which credentials limited to the prefix may not do.
+    pub async fn check(&self) -> Result<(), BoxError> {
+        let list = async {
+            let mut entries = self.operator.lister_with(&self.prefix).limit(1).await?;
+            entries.try_next().await
+        };
+
+        tokio::time::timeout(CHECK_TIMEOUT, list).await??;
+        Ok(())
+    }
+
+    pub async fn writer(&self, path: &str) -> Result<Writer> {
+        self.operator
+            .writer_with(path)
+            .chunk(self.part_size)
+            .await
+            .map_err(|err| Error::Backend(err.into()))
+    }
+
+    pub async fn stat(&self, path: &str) -> Result<Metadata> {
+        self.operator.stat(path).await.map_err(Error::backend)
+    }
+
+    /// Opens stored bytes, pinned to the version in `meta` where possible.
+    pub async fn open(
+        &self,
+        path: &str,
+        meta: &Metadata,
+        range: Range<u64>,
+    ) -> Result<StoredStream> {
+        if range.is_empty() {
+            return Ok(StoredStream::new(stream::empty().boxed()));
+        }
+
+        let mut reader = self.operator.reader_with(path);
+        if self.operator.info().capability().read_with_if_match
+            && let Some(etag) = meta.etag()
+        {
+            reader = reader.if_match(etag);
+        }
+
+        let stream = reader
+            .await
+            .map_err(Error::backend)?
+            .into_stream(range)
+            .await
+            .map_err(Error::backend)?
+            .map_ok(|buffer| buffer.to_bytes())
+            .map_err(Error::backend);
+        Ok(StoredStream::new(stream.boxed()))
+    }
+
+    /// Files directly inside `dir`. A missing folder is an empty one.
+    pub async fn list_files(&self, dir: &str) -> Result<Vec<String>> {
+        let entries = match self.operator.list(dir).await.map_err(Error::backend) {
+            Err(Error::NotFound) => Vec::new(),
+            entries => entries?,
+        };
+
+        Ok(entries
+            .into_iter()
+            .filter(|entry| entry.metadata().mode() != EntryMode::DIR)
+            .map(|entry| entry.path().to_owned())
+            .collect())
+    }
+
+    /// Missing files are skipped.
+    pub async fn delete_files(&self, paths: Vec<String>) -> Result<()> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+
+        self.operator
+            .delete_iter(paths)
+            .await
+            .map_err(|err| Error::Backend(err.into()))
+    }
+
+    /// Does nothing on S3, or if the folder is missing or not empty.
+    pub async fn remove_empty_dir(&self, dir: &str) -> Result<()> {
+        let Some(dirs) = &self.dirs else {
+            return Ok(());
+        };
+
+        match dirs.delete(dir).await {
+            Err(err) if !is_not_empty(&err) => match Error::backend(err) {
+                Error::NotFound => Ok(()),
+                err => Err(err),
+            },
+            _ => Ok(()),
+        }
+    }
+}
+
+fn s3(config: &S3Config) -> opendal::Result<Operator> {
+    // Only the config decides where data goes, never the environment.
+    let mut builder = S3::default()
+        .disable_config_load()
+        .disable_ec2_metadata()
+        .bucket(&config.bucket)
+        .region(config.region.as_deref().unwrap_or(DEFAULT_REGION))
+        .access_key_id(&config.access_key)
+        .secret_access_key(&config.secret_key);
+    if let Some(endpoint) = &config.endpoint {
+        builder = builder.endpoint(endpoint);
+    }
+
+    // Has to go below the retry layer: each attempt is limited on its own.
+    let timeout = TimeoutLayer::new()
+        .with_timeout(S3_STAT_TIMEOUT)
+        .with_io_timeout(S3_IO_TIMEOUT);
+    Ok(Operator::new(builder)?.layer(timeout))
+}
+
+/// OpenDAL would create a missing folder. That hides a typo or a disk that is
+/// not mounted.
+fn fs_root(path: &Path) -> Result<&str, String> {
+    let root = path
+        .to_str()
+        .ok_or_else(|| format!("path {path:?} is not valid UTF-8"))?;
+    if !path.is_dir() {
+        return Err(format!(
+            "folder {root:?} does not exist or is not accessible, create it before the first start"
+        ));
+    }
+
+    Ok(root)
+}
+
+fn fs(root: &str) -> opendal::Result<Operator> {
+    let tmp = format!("{}/{TMP_DIR}", root.trim_end_matches('/'));
+    Operator::new(Fs::default().root(root).atomic_write_dir(&tmp))
+}
+
+fn normalize_prefix(prefix: &str) -> Option<String> {
+    let prefix = prefix.trim_matches('/');
+    if prefix.is_empty() {
+        return Some(String::new());
+    }
+
+    prefix
+        .split('/')
+        .all(|segment| !matches!(segment, "" | "." | ".."))
+        .then(|| format!("{prefix}/"))
+}
+
+fn is_not_empty(err: &opendal::Error) -> bool {
+    std::error::Error::source(err)
+        .and_then(|source| source.downcast_ref::<io::Error>())
+        .is_some_and(|err| err.kind() == io::ErrorKind::DirectoryNotEmpty)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefixes() {
+        for (prefix, expected) in [
+            ("", Some("")),
+            ("/", Some("")),
+            ("prod", Some("prod/")),
+            ("/a/b/", Some("a/b/")),
+            ("a//b", None),
+            ("../a", None),
+            ("a/.", None),
+        ] {
+            assert_eq!(normalize_prefix(prefix).as_deref(), expected, "{prefix}");
+        }
+    }
+}

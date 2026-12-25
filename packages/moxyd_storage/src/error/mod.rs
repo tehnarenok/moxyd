@@ -1,0 +1,64 @@
+use opendal::ErrorKind;
+
+pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum Error {
+    /// Only returned by `Storage::new`.
+    #[error("invalid storage config: {0}")]
+    InvalidConfig(String),
+    #[error("invalid object key: {0}")]
+    InvalidKey(&'static str),
+    #[error("unknown bucket")]
+    UnknownBucket,
+    #[error("not found")]
+    NotFound,
+    #[error("range starts beyond the end of the file, size is {size}")]
+    RangeNotSatisfiable { size: u64 },
+    /// Only returned by `Storage::check`.
+    #[error("storage {storage:?} is not available")]
+    Unavailable {
+        storage: String,
+        #[source]
+        source: BoxError,
+    },
+    /// Bad header, impossible size or failed tag. A wrong master key under a
+    /// known id looks the same.
+    #[error("corrupted file: {0}")]
+    Corrupted(&'static str),
+    /// Written by a newer moxyd, or the version byte is damaged.
+    #[error("unsupported encryption format version {version}")]
+    UnsupportedVersion { version: u8 },
+    #[error("encryption key {key_id} is not in the config")]
+    UnknownEncryptionKey { key_id: u32 },
+    #[error("unencrypted file in an encrypted bucket")]
+    UnexpectedPlaintext,
+    #[error("unencrypted content must not start with the encryption magic")]
+    ReservedContent,
+    /// The caller's input stream failed. Holds the original error.
+    #[error("input stream failed")]
+    Body(#[source] BoxError),
+    #[error("storage backend failed")]
+    Backend(#[source] BoxError),
+}
+
+impl Error {
+    pub(crate) fn backend(err: opendal::Error) -> Self {
+        match err.kind() {
+            ErrorKind::NotFound => Self::NotFound,
+            _ => Self::Backend(err.into()),
+        }
+    }
+
+    /// The file no longer matches the version a read was pinned to.
+    pub(crate) fn is_version_mismatch(&self) -> bool {
+        match self {
+            Self::Backend(err) => err
+                .downcast_ref::<opendal::Error>()
+                .is_some_and(|err| err.kind() == ErrorKind::ConditionNotMatch),
+            _ => false,
+        }
+    }
+}

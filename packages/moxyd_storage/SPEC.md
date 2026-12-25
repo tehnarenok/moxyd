@@ -1,0 +1,234 @@
+# moxyd_storage specification
+
+Status: draft, 2026-12-25
+
+The only crate that talks to storage. It writes, reads and deletes objects, and encrypts and decrypts them as streams.
+
+Callers describe **what** they want with an `ObjectKey`. Paths, file names, encryption headers and OpenDAL types never leave this crate.
+
+| In scope | Out of scope |
+|---|---|
+| Building and validating paths | HTTP, tokens, access rules |
+| Streaming write and read, byte ranges | Generating UUIDs (the proxy does it) |
+| Encryption and key selection | Content of `Meta`, type detection, hashing, size limits |
+| Deleting an object | Public listing, index, TTL and `gc` (later) |
+| S3 and filesystem backends | Image processing, variant fingerprints |
+
+The layout and the encrypted file format are defined in the root [`SPEC.md`](../../SPEC.md), sections 3 and 8.
+
+## 1. Input types
+
+```rust
+/// One upload.
+pub struct ObjectId {
+    pub bucket: String,
+    pub tenant: Option<Tenant>,   // None -> `_default`
+    pub media: MediaType,
+    pub id: Uuid,                 // UUIDv7
+}
+
+pub struct Tenant {
+    pub name: String,
+    pub value: Option<String>,    // None -> `_`, tenant without a parameter
+}
+
+pub enum MediaType { 
+    Files, // -> '_files'
+    Images  // -> '_images'
+}
+
+/// One stored file of an upload.
+pub struct ObjectKey {
+    pub object: ObjectId,
+    pub part: Part,
+}
+
+pub enum Part {
+    Orig, // -> '_orig'
+    Meta, // -> '_meta'
+    Variant(String),              // e.g. "small_1f9c03ab.webp"
+}
+```
+
+The variant name is opaque here. The caller builds it from the variant, fingerprint and format.
+
+## 2. Path
+
+```
+<prefix>/moxyd_data/<bucket>/<tenant>/<media>/<aa>/<bb>/<cc>/<dd>/<uuid7>/<value>/<part>
+```
+
+| Segment | Value |
+|---|---|
+| `prefix` | From the storage config, optional |
+| `tenant` | Tenant name or `_default` |
+| `media` | `_files` or `_images` |
+| `aa/bb/cc/dd` | First four bytes of the UUID, lowercase hex |
+| `uuid7` | Full UUID, lowercase, with hyphens |
+| `value` | Tenant value or `_` |
+| `part` | `_orig`, `_meta` or the variant name as given. Variants start with a letter, so they cannot clash with the other two |
+
+**Validation** happens before any storage call. Failure returns `InvalidKey`.
+
+| Field | Rule |
+|---|---|
+| `bucket`, tenant `name` | `[a-z][a-z0-9_-]*`, up to 64 bytes |
+| tenant `value` | `[A-Za-z0-9._-]+`, up to 128 bytes, not `.`, `..` or `_` |
+| variant | `[a-z][a-z0-9_-]*\.[a-z0-9]+`, up to 200 bytes |
+| `id` | UUID version 7 |
+
+Whether a tenant exists in config, and whether it needs a value, is checked by the caller.
+
+## 3. API
+
+```rust
+impl Storage {
+    pub fn new(config: StorageConfig) -> Result<Self>;
+
+    /// Fails if a storage cannot be reached. Call it at startup.
+    pub async fn check(&self) -> Result<()>;
+
+    /// Returns the plaintext size.
+    pub async fn write<S>(&self, key: &ObjectKey, body: S) -> Result<u64>
+    where
+        S: Stream<Item = Result<Bytes, BoxError>> + Send;
+
+    /// `..` reads everything.
+    pub async fn read(&self, key: &ObjectKey, range: impl RangeBounds<u64>) -> Result<ReadObject>;
+
+    /// Deletes the whole upload with all its parts.
+    pub async fn delete(&self, object: &ObjectId) -> Result<()>;
+}
+
+pub struct ReadObject {
+    pub size: u64,                // full plaintext size
+    pub range: Range<u64>,        // what `body` contains
+    pub body: BoxStream<'static, Result<Bytes>>,
+}
+```
+
+`Storage` is cheap to clone and safe to share between tasks. All sizes and offsets are plaintext; callers never see encrypted ones.
+
+### check
+
+- Lists one entry under the prefix of every configured storage. It finds a wrong S3 bucket, which `read` reports only as `NotFound`.
+- Takes at most 15 seconds, including retries.
+
+### write
+
+- The body is streamed. Memory use per write is bounded by the backend part size, not by the file size.
+- The file becomes visible only when complete. If `body` yields an error, the write is aborted and nothing is left visible. Callers enforce size limits this way.
+- Writing an existing key replaces it. This is safe for variants, where replicas may generate the same one. `Orig` and `Meta` must be written once; the crate does not enforce it.
+- Parts are independent. The caller writes `Meta` last and calls `delete` if an upload fails halfway.
+
+### read
+
+- The range is clamped to the size. A start at or beyond the end returns `RangeNotSatisfiable`, except for a full read of an empty file.
+- The first chunk is decrypted before `read` returns. A missing file, unknown key or damaged start is therefore an ordinary error, not a broken stream.
+- If the file is replaced before the first chunk is decrypted, the read starts over, up to 3 attempts in total. S3 reports a replaced file itself through `If-Match`. On a filesystem it looks like `Corrupted`, so the size and modification time are compared again before that error is returned.
+- Damage found later is an error inside `body`. The HTTP response has already started, so the caller must drop the connection rather than end it normally.
+
+### delete
+
+- Removes every file of the object, including variants of old configs. This lists the object's own folder internally.
+- `_meta` is removed last, so an interrupted deletion can be repeated.
+- Deleting a missing object succeeds.
+- On the filesystem, also removes the empty `<value>` and `<uuid7>` folders. It leaves `aa/bb/cc/dd` in place, because a parallel upload may be using them.
+
+## 4. Encryption
+
+Enabled per bucket. Callers do not see a difference.
+
+```
+plaintext stream -> 64 KiB chunks -> ChaCha20-Poly1305 -> header + chunks -> OpenDAL
+```
+
+**Write.** Each file gets a fresh random salt, so each has its own key. The last chunk is marked in its nonce, so the writer holds back one full chunk until it knows whether more data follows.
+
+**Read.** For a plaintext range `[start, end)`:
+
+```
+first = start / 65536
+last  = (end - 1) / 65536
+encrypted bytes = [41 + first * 65552, min(41 + (last + 1) * 65552, encrypted_size))
+```
+
+- The header is always needed. When `first > 0` it is a separate small request that can run in parallel with the main one.
+- Plaintext size is computed from the encrypted size: `n = ceil((encrypted_size - 41) / 65552)`, `size = encrypted_size - 41 - 16 * n`. Impossible sizes return `Corrupted`.
+- Whether a chunk is the last one follows from the size, so a truncated file fails on its last chunk. A range that does not include the last chunk cannot detect truncation.
+- When a read takes several requests, they are pinned to one version with `If-Match` where the backend supports it.
+
+**Mixed buckets.** Files are recognised by the `MOXY` magic.
+
+| Bucket | File has the header | File has no header |
+|---|---|---|
+| `encryption: true` | Decrypt | `UnexpectedPlaintext`, or read as is with `allow_plaintext: true` |
+| `encryption: false` | Decrypt, so turning encryption off keeps old files readable | Read as is |
+
+To keep this unambiguous, an unencrypted write whose content starts with `MOXY` is rejected with `ReservedContent`.
+
+Master and file keys are wiped from memory on drop and never appear in `Debug` output, errors or logs.
+
+## 5. Config
+
+The crate receives a typed config. Loading files and expanding environment variables happens elsewhere.
+
+```rust
+pub struct StorageConfig {
+    pub storages: HashMap<String, BackendConfig>,   // S3 or Fs, each with an optional prefix
+    pub encryption: Option<EncryptionConfig>,       // active key id and all keys
+    pub buckets: HashMap<String, BucketConfig>,
+}
+
+pub struct BucketConfig {
+    pub storage: String,
+    pub encryption: bool,
+    pub allow_plaintext: bool,
+}
+```
+
+`Storage::new` fails if a bucket refers to an unknown storage, a key is not 32 bytes, key ids repeat, or a bucket has encryption on without an active key. It also rejects invalid bucket names and storage prefixes. All of these return `InvalidConfig`.
+
+Unknown fields are ignored, because the crate receives a part of the root config. Rejecting them is up to the loader.
+
+**Backends**
+
+- **S3**: `region` is optional, `us-east-1` by default. AWS environment variables and profiles are ignored: only the config decides where data goes.
+- **S3**: requests have a time limit per attempt, with up to 4 attempts: 10 seconds for `stat`, 60 seconds for any other call. A silent server fails a read after about 45 seconds and a write after about 4 minutes.
+- **S3**: multipart upload with 8 MiB parts. If a write is cancelled rather than failed, for example because the client disconnected, an incomplete multipart upload may remain. A bucket lifecycle rule must clean these up.
+- **Filesystem**: the root folder must exist and its path must be valid UTF-8. It is never created, so that a typo or a disk that is not mounted stops startup.
+- **Filesystem**: `atomic_write_dir` is always set to `moxyd_tmp` inside the storage root, so it is on the same volume. Cancelled writes may leave temporary files there; `gc` removes them.
+- Transient errors are retried by OpenDAL's retry layer.
+
+## 6. Errors
+
+| Error | Meaning |
+|---|---|
+| `InvalidConfig` | `Storage::new` got an invalid config |
+| `Unavailable { storage }` | `check` could not reach this storage |
+| `InvalidKey` | A field of the key failed validation |
+| `UnknownBucket` | Bucket is not in the config |
+| `NotFound` | No such file |
+| `RangeNotSatisfiable { size }` | Range starts beyond the end |
+| `Corrupted` | Bad header, impossible size or failed tag |
+| `UnsupportedVersion { version }` | Written by a newer moxyd, or the version byte is damaged |
+| `UnknownEncryptionKey { key_id }` | File uses a key missing from the config |
+| `UnexpectedPlaintext` | Unencrypted file in an encrypted bucket |
+| `ReservedContent` | Unencrypted content starts with `MOXY` |
+| `Body` | The caller's input stream failed |
+| `Backend` | Any other storage error |
+
+A wrong master key under a known id cannot be told apart from damage and is reported as `Corrupted`.
+
+## 7. Tests
+
+- **Paths:** exact expected strings for each combination of tenant, value, media type and part; every validation rule.
+- **Round trip**, encrypted and not, at sizes 0, 1, 65535, 65536, 65537 and several MiB, with input split at random points.
+- **Ranges:** random ranges compared with a slice of the plaintext, including chunk boundaries.
+- **Tampering:** a flipped byte in the header, a chunk and a tag; truncation, also exactly at a chunk boundary; swapped chunks; a file moved to another part or UUID. All must fail.
+- **Format stability:** a stored encrypted sample with a fixed key must always decrypt.
+- **Failed input stream:** nothing is visible afterwards.
+- **Wrong storage:** a missing root folder is rejected and not created; `check` fails for an unknown S3 bucket; a server that never answers gives an error in time.
+- **File replaced during a read:** the read starts over and returns the new version.
+- **Delete:** all parts are gone, a repeat succeeds, neighbouring objects are untouched.
+- The same suite runs against the filesystem and an S3-compatible server.
