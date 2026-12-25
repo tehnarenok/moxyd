@@ -1,4 +1,8 @@
-use std::{io, ops::Range, path::Path};
+use std::{
+    io,
+    ops::Range,
+    path::{Path, PathBuf},
+};
 
 use futures::{StreamExt, TryStreamExt, stream};
 use opendal::{
@@ -15,6 +19,7 @@ use crate::{
         TMP_DIR,
     },
     error::{BoxError, Error, Result},
+    path::join_dir,
 };
 
 /// One configured storage.
@@ -184,20 +189,20 @@ fn fs_root(path: &Path) -> Result<&str, String> {
 }
 
 fn fs(root: &str) -> opendal::Result<Operator> {
-    let tmp = format!("{}/{TMP_DIR}", root.trim_end_matches('/'));
-    Operator::new(Fs::default().root(root).atomic_write_dir(&tmp))
+    // A system path, not a storage one: it is absolute and has its own rules.
+    let tmp: PathBuf = Path::new(root).join(TMP_DIR).components().collect();
+    Operator::new(
+        Fs::default()
+            .root(root)
+            .atomic_write_dir(&tmp.to_string_lossy()),
+    )
 }
 
 fn normalize_prefix(prefix: &str) -> Option<String> {
-    let prefix = prefix.trim_matches('/');
-    if prefix.is_empty() {
-        return Some(String::new());
-    }
-
     prefix
         .split('/')
-        .all(|segment| !matches!(segment, "" | "." | ".."))
-        .then(|| format!("{prefix}/"))
+        .all(|segment| !matches!(segment, "." | ".."))
+        .then(|| join_dir([prefix]))
 }
 
 fn is_not_empty(err: &opendal::Error) -> bool {
@@ -217,9 +222,10 @@ mod tests {
             ("/", Some("")),
             ("prod", Some("prod/")),
             ("/a/b/", Some("a/b/")),
-            ("a//b", None),
+            ("a//b", Some("a/b/")),
             ("../a", None),
             ("a/.", None),
+            ("a//..//b", None),
         ] {
             assert_eq!(normalize_prefix(prefix).as_deref(), expected, "{prefix}");
         }

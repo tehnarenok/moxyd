@@ -7,6 +7,7 @@ mod config;
 mod constants;
 mod crypto;
 mod error;
+mod path;
 mod storage;
 mod tree;
 

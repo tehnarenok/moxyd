@@ -14,6 +14,7 @@ use crate::{
     constants::META_FILE,
     crypto::{Encryptor, Keyring, MAGIC},
     error::{BoxError, Error, Result},
+    path::join,
     tree::{ObjectId, ObjectKey, is_name},
 };
 
@@ -162,7 +163,7 @@ impl Storage {
         object.validate()?;
         let backend = &self.bucket(object)?.backend;
         let dir = object.dir(&backend.prefix);
-        let meta = format!("{dir}{META_FILE}");
+        let meta = join([dir.as_str(), META_FILE]);
 
         let mut files = backend.list_files(&dir).await?;
         files.retain(|path| *path != meta);

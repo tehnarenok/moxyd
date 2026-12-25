@@ -6,6 +6,7 @@ use crate::{
         MAX_VARIANT_LEN, META_FILE, NO_VALUE, ORIG_FILE,
     },
     error::{Error, Result},
+    path::{join, join_dir},
 };
 
 /// One upload.
@@ -94,19 +95,25 @@ impl ObjectId {
         let tenant = self.tenant.as_ref().map_or(DEFAULT_TENANT, |t| &t.name);
         let [a, b, c, d, ..] = self.id.as_bytes();
 
-        format!(
-            "{prefix}{DATA_DIR}/{bucket}/{tenant}/{media}/{a:02x}/{b:02x}/{c:02x}/{d:02x}/{id}/",
-            bucket = self.bucket,
-            media = self.media.dir(),
-            id = self.id.hyphenated(),
-        )
+        join_dir([
+            prefix,
+            DATA_DIR,
+            &self.bucket,
+            tenant,
+            self.media.dir(),
+            &format!("{a:02x}"),
+            &format!("{b:02x}"),
+            &format!("{c:02x}"),
+            &format!("{d:02x}"),
+            &self.id.hyphenated().to_string(),
+        ])
     }
 
-    /// Folder with all parts of the object: `<uuid dir><value>/`
+    /// Folder with all parts of the object: `<uuid dir>/<value>/`
     pub(crate) fn dir(&self, prefix: &str) -> String {
         let value = self.tenant.as_ref().and_then(|t| t.value.as_deref());
 
-        format!("{}{}/", self.uuid_dir(prefix), value.unwrap_or(NO_VALUE))
+        join_dir([&self.uuid_dir(prefix), value.unwrap_or(NO_VALUE)])
     }
 }
 
@@ -121,7 +128,7 @@ impl ObjectKey {
     }
 
     pub(crate) fn path(&self, prefix: &str) -> String {
-        format!("{}{}", self.object.dir(prefix), self.part.file_name())
+        join([&self.object.dir(prefix), self.part.file_name()])
     }
 }
 
@@ -201,7 +208,9 @@ mod tests {
 
                     key.validate().unwrap();
                     assert_eq!(key.path(""), expected);
-                    assert_eq!(key.path("prod/"), format!("prod/{expected}"));
+                    for prefix in ["prod", "prod/", "/prod//"] {
+                        assert_eq!(key.path(prefix), format!("prod/{expected}"));
+                    }
                 }
             }
         }
