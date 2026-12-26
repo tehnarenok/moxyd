@@ -191,7 +191,7 @@ pub struct BucketConfig {
 
 `Storage::new` fails if a bucket refers to an unknown storage, a key is not 32 bytes, key ids repeat, or a bucket has encryption on without an active key. It also rejects invalid bucket names and storage prefixes. All of these return `InvalidConfig`.
 
-Unknown fields are ignored, because the crate receives a part of the root config. Rejecting them is up to the loader.
+`moxyd_config` fills it in. `BackendConfig` and `EncryptionConfig` are read from the file as they are and reject unknown fields.
 
 **Backends**
 

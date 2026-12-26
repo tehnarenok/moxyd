@@ -1,0 +1,16 @@
+[package]
+name = "moxyd_config"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+
+[dependencies]
+moxyd_auth = { path = "../moxyd_auth", features = ["serde"] }
+moxyd_core = { path = "../moxyd_core" }
+moxyd_image = { path = "../moxyd_image" }
+moxyd_proxy = { path = "../moxyd_proxy" }
+moxyd_storage = { path = "../moxyd_storage" }
+moxyd_types = { path = "../moxyd_types", features = ["serde"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_path_to_error = "0.1.20"
+yaml_serde = "0.10.7"

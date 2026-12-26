@@ -36,6 +36,8 @@ server:
   cookie: moxyd_token
   cors:
     origins: [https://app.example.com]   # sites whose scripts may call moxyd, default: none. Buckets can override
+  response_idle_timeout: 30s     # disconnect clients that stop reading
+  shutdown_timeout: 30s
 
 storages:
   my-storage:
@@ -75,12 +77,19 @@ image_processing:                # shared by all buckets
   max_queue: 16
   queue_timeout: 30s
 
+limits:                          # shared by all buckets
+  source_memory: 256MiB          # images being uploaded or read for a variant, not decoded
+  upload_idle_timeout: 30s       # longest pause within an upload
+  image_upload_timeout: 5m       # whole upload of an image
+  image_storage_timeout: 60s     # one read or write of an image in the storage
+
 buckets:
   my-bucket:
     storage: my-storage
     access: private              # private (default) | public
     public_url: https://media.example.com/my-bucket   # how clients reach this bucket, default: server.public_url + /<bucket>
     cdn: none                    # none (default) | revalidate, see section 4
+    max_age: 1d                  # how long browsers and CDNs keep public files and signed URLs
     cors:                        # replaces server.cors for this bucket
       origins: [https://admin.example.com]
     session: false               # true: enable `_session` for this bucket, see section 6
@@ -154,7 +163,7 @@ buckets:
 
 **Rules**
 
-- `access`, `cdn` and `ttl` are inherited from the bucket when absent in a tenant. `never` is explicit; `null` is a config error.
+- `access`, `cdn`, `max_age` and `ttl` are inherited from the bucket when absent in a tenant. `never` is explicit; `null` is a config error.
 - Uploads without a tenant go to the built-in `_default` tenant, which uses the bucket settings. It cannot be declared in `tenants`; only issuer rules refer to it by name.
 - Bucket, tenant and variant names match `[a-z][a-z0-9_-]*`. A leading `_` is reserved for moxyd, so tenants may be called `files`, `images` or `default`. No other names are forbidden.
 - `pattern` is matched against the whole value. Regardless of it, values are limited to 128 bytes of `[A-Za-z0-9._-]` and cannot be `.`, `..` or `_`.
@@ -190,7 +199,7 @@ prod/moxyd_data/my-bucket/users/_images/01/a2/a9/95/01a2a995-da60-7…/123/_orig
 - `aa/bb/cc/dd` are the first four bytes of the UUIDv7. They are a **time partition**, not a hash: one `dd` folder covers about 65.5 seconds.
 - `fingerprint` is a short hash of the variant settings, output format and pipeline version. Changing a variant produces new keys, so stale results are never served from storage. It never appears in URLs: clients use only variant names from the config, such as `small`.
 
-`_meta` is a versioned, immutable record: bucket, tenant, parameter, detected type, size, SHA-256 of the content, original filename and image dimensions. If its bucket, tenant or parameter does not match the URL, the proxy returns 404. It is written last, so **an object exists only if `_meta` exists**.
+`_meta` is a versioned, immutable record: bucket, tenant, parameter, detected type, size, SHA-256 of the content and image dimensions. If its bucket, tenant or parameter does not match the URL, the proxy returns 404. It is written last, so **an object exists only if `_meta` exists**.
 
 **No caches.** moxyd keeps no files or metadata in memory or on disk. Put a CDN in front of it for repeated reads.
 
@@ -214,6 +223,7 @@ location /my-bucket/ { proxy_pass http://moxyd:8080/media/my-bucket/; }
 | `GET, HEAD /<prefix>/<bucket>/<scope>/images/<id>/<variant>` | Variant, format chosen by `Accept` | Read or signed URL, if private |
 | `GET, HEAD /<prefix>/<bucket>/<scope>/images/<id>/<variant>.<format>` | Variant in an explicit format | Read or signed URL, if private |
 | `DELETE /<prefix>/<bucket>/<scope>/<type>/<id>` | Delete an object | Delete |
+| `GET, HEAD /ping` | For Docker and load balancers: 200, or 503 during shutdown. Outside of the prefix, so the prefix cannot be `ping` | None |
 | `POST /<prefix>/<bucket>/_session` | Store a read token as a cookie (needs `session`) | Read, in `Authorization` |
 | `DELETE /<prefix>/<bucket>/_session` | Remove this cookie | None |
 
@@ -224,8 +234,8 @@ There is no request for listing, and none to delete everything of one user. Back
 1. Verify the write token and match it against the URL.
 2. Read the first bytes, detect the type by signature and apply `allow` / `unknown`. The client's `Content-Type` is not trusted.
 3. Generate the UUIDv7.
-4. Write in order: `_orig` (streamed), `_meta`.
-5. Generate variants according to `mode`. A failure here does not fail the upload; the variant is generated on first request.
+4. Files: stream into `_orig`, then write `_meta`.
+5. Images: collect in memory and generate variants according to `mode`. A damaged image is refused before anything is stored. Then write `_orig` and the variants, and `_meta` last. A variant that is too large or fails to be stored does not fail the upload; it is generated on first request.
 
 ```json
 {
@@ -253,14 +263,14 @@ A client can report a wrong id or a wrong template to the backend. The backend m
 2. Compute expiry from the UUIDv7 and the TTL. Expired objects return 404 even if they are still stored.
 3. Answer `304` if `If-None-Match` matches, without a storage access.
 4. For a variant, read its file directly, without `_meta`: the path already holds the bucket, tenant and parameter, and the format gives the type. If the file is missing, load `_meta`, then generate, store and return it.
-5. For `_orig`, load `_meta` for the type and filename, in parallel with the file.
+5. For `_orig`, load `_meta` for the type, in parallel with the file.
 
 ### Response headers
 
 - Format chosen by `Accept`: `Vary: Accept`, with a separate `ETag` per format.
-- `ETag` is built from the UUID and the file name, which includes the fingerprint for variants. It needs no storage access.
-- `Cache-Control` is set as below. `max-age` never exceeds the remaining TTL or the remaining lifetime of a signed URL. Variants are not `immutable`, because their settings can change. Errors are sent with `no-store`.
-- Always `X-Content-Type-Options: nosniff`. `files` are sent with `Content-Disposition: attachment`. Serve moxyd from a separate domain where possible.
+- `ETag` is a hash of the UUID and the file name, which includes the fingerprint for variants. It needs no storage access.
+- `Cache-Control` is set as below. `max-age` is `max_age` of the config, but never exceeds the remaining TTL or the remaining lifetime of a signed URL. Variants are not `immutable`, because their settings can change. Errors are sent with `no-store`.
+- Always `X-Content-Type-Options: nosniff`. `files` are sent with `Content-Disposition: attachment` and the name `<id>.<extension>`. moxyd does not store the name that a file had on the user's device. Serve moxyd from a separate domain where possible.
 
 | Access | `Cache-Control` |
 |---|---|
@@ -276,7 +286,7 @@ A client can report a wrong id or a wrong template to the backend. The backend m
 - The bucket is known from the URL, also for `OPTIONS`. Its own `cors` applies, or `server.cors` if it has none. The same goes for `<bucket>/_session`. Unknown buckets use `server.cors`.
 - Only the listed sites get `Access-Control-Allow-Origin`, always with the exact origin and `Access-Control-Allow-Credentials: true`. Others get no CORS headers.
 - With `"*"` the header is `Access-Control-Allow-Origin: *`, never with `Allow-Credentials`. Scripts of any site can then read public files, but nothing through the user's cookie.
-- `OPTIONS` is answered without a token. Allowed are the methods of section 4, the headers `Authorization`, `Content-Type`, `Range` and `If-None-Match`, and scripts may read `ETag`, `Content-Range` and `Retry-After`.
+- `OPTIONS` is answered without a token. Allowed are the methods of section 4, the headers `Authorization` (only for `_session`), `Content-Type`, `Range` and `If-None-Match`, and scripts may read `ETag`, `Content-Range` and `Retry-After`.
 - Error responses carry the same headers, otherwise a script cannot see the status.
 - If exact origins apply, every response has `Vary: Origin`, also when the request has no `Origin`. A CDN must respect it or add the CORS headers itself.
 - CORS is not access control. Tokens are still checked.
@@ -287,7 +297,7 @@ A client can report a wrong id or a wrong template to the backend. The backend m
 
 - It is off by default because **a wrongly configured CDN serves private files to anyone**. Test it: a second request without a token must return 401.
 - A deleted object is still served to those with access until it is purged from the CDN, because `304` does not look at the storage.
-- The CDN must forward the token cookie and the `Authorization` header, but not make them a part of the cache key.
+- The CDN must forward the token cookie, but not make it a part of the cache key.
 - Use URLs with an explicit format, such as `small.webp`. Many CDNs ignore `Vary: Accept`.
 
 | CDN | Setup |
@@ -304,10 +314,14 @@ A client can report a wrong id or a wrong template to the backend. The backend m
 | 401 | Token or signature missing, invalid or expired |
 | 403 | Token or signature valid but does not cover the request |
 | 404 | Unknown, deleted or expired object; unknown bucket, tenant or variant; image original with `serve_orig` off |
+| 405 | Method not supported for this URL |
+| 408 | Upload too slow |
 | 413 | Size or pixel limit exceeded |
 | 415 | Type not allowed |
+| 416 | Range starts beyond the end of the file |
 | 422 | Image cannot be decoded |
-| 503 | Image queue is full or waiting took too long; sent with `Retry-After` |
+| 500 | The storage failed or a stored file is damaged |
+| 503 | Image queue or memory is full, waiting took too long, or moxyd is shutting down; sent with `Retry-After` |
 
 ## 5. Images
 
@@ -352,7 +366,7 @@ Backends sign access offline with a shared secret, in the style of AWS Signature
 
 | | Read token | Write token | Delete token | Signed URL |
 |---|---|---|---|---|
-| Carried in | Cookie or `Authorization: Bearer` | `token` query parameter | `Authorization: Bearer` only | `key`, `iat`, `exp`, `sig` and optional `for` query parameters |
+| Carried in | Cookie. `Authorization` only for `_session` | `token` query parameter | `Authorization: Bearer` only | `key`, `iat`, `exp`, `sig` and optional `for` query parameters |
 | Held by | Browser, backend | Browser, for minutes | Backend only | Anyone with the link |
 | Allows | Reading everything in a list of grants | Upload to one bucket, scope and media type | Deleting in one bucket and scope | `GET` and `HEAD` of one exact path, or of all variants of one image |
 | Default maximum lifetime | 24 hours | 1 hour | 5 minutes | 7 days |
@@ -380,7 +394,6 @@ A browser can send several cookies with the name `server.cookie`, for example on
 - Access is given if **one** of them is valid and covers the request. Grants of different tokens are not combined.
 - If none does: 403 if at least one is valid, otherwise 401.
 - Only the first `MAX_TOKEN_COOKIES = 4` are checked, so that a request cannot cause unlimited work. This is a constant in `moxyd_proxy`, not a config option: more than two are not expected.
-- If there is an `Authorization` header, only it is checked.
 
 ### moxyd on another domain
 
@@ -509,7 +522,7 @@ S3 lifecycle rules may replace step 2 on S3, but are not required.
 
 Enabled per bucket. It protects against anyone who can read the storage: the provider, a leaked S3 key, a stolen disk or backup. It does **not** protect against a compromised moxyd host, which holds the keys.
 
-`_orig`, `_meta` and variants are encrypted. Storage keys and object sizes stay visible, including tenant names and parameters. Original filenames are inside `_meta`, so they are hidden.
+`_orig`, `_meta` and variants are encrypted. Storage keys and object sizes stay visible, including tenant names and parameters.
 
 **File format, version 1**
 
@@ -532,7 +545,7 @@ body:   chunks of 64 KiB plaintext, each followed by a 16-byte tag
 
 **Turning it on later** affects new objects only. A bucket with encryption on rejects unencrypted objects, unless `allow_plaintext: true` is set for a migration.
 
-**Recovery.** `moxyd export <bucket> <dir>` decrypts everything and restores original filenames. It needs only the storage, the config and the keys, not a running service. `moxyd verify` reads all objects and checks tags and hashes.
+**Recovery.** `moxyd export <bucket> <dir>` decrypts everything into files named `<id>.<extension>`. It needs only the storage, the config and the keys, not a running service. `moxyd verify` reads all objects and checks tags and hashes.
 
 ## 9. Backend notes
 
@@ -549,10 +562,10 @@ body:   chunks of 64 KiB plaintext, each followed by a 16-byte tag
 - Several replicas need a shared volume.
 - Each upload creates several files and folders. Watch inode usage.
 
-**Operation** (in `moxyd_proxy`)
+**Operation**
 
-- Graceful shutdown: on SIGTERM, stop accepting requests, finish the current ones within a time limit, then exit.
-- OpenTelemetry logs, metrics and traces, exported over OTLP. Tokens, signatures and keys never appear in them.
+- Graceful shutdown (in `moxyd_proxy`): on SIGTERM, stop accepting requests, finish the current ones within a time limit, then exit.
+- OpenTelemetry logs, metrics and traces, exported over OTLP (set up in `moxyd_cli`). Tokens, signatures and keys never appear in them.
 
 ## 10. Plan
 
@@ -582,9 +595,10 @@ Config options that are not implemented yet are rejected at startup, not ignored
 ## 11. Crates
 
 ```
+moxyd_cli -> moxyd_config -> moxyd_proxy, moxyd_core, moxyd_storage, moxyd_image, moxyd_auth
 moxyd_cli -> moxyd_proxy -> moxyd_core -> moxyd_storage, moxyd_image, moxyd_auth
 moxyd_sdk -> moxyd_auth
-moxyd_storage, moxyd_auth -> moxyd_types
+moxyd_storage, moxyd_image, moxyd_auth, moxyd_config -> moxyd_types
 ```
 
 | Crate | Responsibility |
@@ -594,9 +608,10 @@ moxyd_storage, moxyd_auth -> moxyd_types
 | `moxyd_image` | Turns one image into variants, with its own queue and limits |
 | `moxyd_auth` | Issues and verifies tokens and signed URLs, checks and builds object URLs. No I/O |
 | `moxyd_sdk` | For Rust backends: upload URLs, cookies, checked and signed URLs. Hides how they are built |
-| `moxyd_core` | Everything that is moxyd but not HTTP: config, upload and read flow, `_meta`, file type checks, TTL, generating variants |
-| `moxyd_proxy` | HTTP only: URLs, `Accept`, headers, cookies, status codes, graceful shutdown, telemetry. A library |
-| `moxyd_cli` | The only binary, `moxyd` |
+| `moxyd_config` | The config file: YAML, variables, defaults and checks. **The only place with inheritance.** Every crate declares its own config, this one fills them in. Only `moxyd_cli` uses it. See [`packages/moxyd_config/SPEC.md`](packages/moxyd_config/SPEC.md) |
+| `moxyd_core` | Everything that is moxyd but not HTTP: access, upload and read flow, `_meta`, file type checks, TTL, generating variants. See [`packages/moxyd_core/SPEC.md`](packages/moxyd_core/SPEC.md) |
+| `moxyd_proxy` | HTTP only: URLs, `Accept`, headers, cookies, status codes, graceful shutdown. A library. See [`packages/moxyd_proxy/SPEC.md`](packages/moxyd_proxy/SPEC.md) |
+| `moxyd_cli` | The only binary, `moxyd`. Reads the config file and sets up telemetry; the other crates only use `tracing` |
 | `moxyd_gc`, v2 | Deletes expired objects and leftovers. Uses `moxyd_core` |
 
 - `moxyd_storage`, `moxyd_image` and `moxyd_auth` do not depend on each other or on `moxyd_core`.

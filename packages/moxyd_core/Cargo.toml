@@ -5,3 +5,8 @@ edition = "2024"
 license.workspace = true
 
 [dependencies]
+moxyd_auth = { path = "../moxyd_auth" }
+moxyd_image = { path = "../moxyd_image" }
+moxyd_storage = { path = "../moxyd_storage" }
+regex = "1.13.2"
+thiserror = "2.0.24"

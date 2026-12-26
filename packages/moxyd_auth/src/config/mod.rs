@@ -10,6 +10,8 @@ use std::time::Duration;
 pub use de::Issuers;
 
 use moxyd_types::is_name;
+#[cfg(feature = "serde")]
+use moxyd_types::units;
 
 use crate::{
     access::{Grant, Target},
@@ -32,7 +34,10 @@ pub struct Issuer {
 
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
+#[cfg_attr(
+    feature = "serde",
+    serde(deny_unknown_fields, expecting = "settings `id` and `secret`")
+)]
 pub struct IssuerKey {
     pub id: String,
     pub secret: Secret,
@@ -41,16 +46,23 @@ pub struct IssuerKey {
 /// Longest time from issuing to expiry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(default, deny_unknown_fields))]
+#[cfg_attr(
+    feature = "serde",
+    serde(
+        default,
+        deny_unknown_fields,
+        expecting = "settings such as `read: 24h`"
+    )
+)]
 pub struct MaxLifetime {
-    #[cfg_attr(feature = "serde", serde(deserialize_with = "de::duration"))]
+    #[cfg_attr(feature = "serde", serde(deserialize_with = "units::duration"))]
     pub read: Duration,
-    #[cfg_attr(feature = "serde", serde(deserialize_with = "de::duration"))]
+    #[cfg_attr(feature = "serde", serde(deserialize_with = "units::duration"))]
     pub write: Duration,
-    #[cfg_attr(feature = "serde", serde(deserialize_with = "de::duration"))]
+    #[cfg_attr(feature = "serde", serde(deserialize_with = "units::duration"))]
     pub delete: Duration,
     /// Signed URLs. Includes the step that they are rounded to.
-    #[cfg_attr(feature = "serde", serde(deserialize_with = "de::duration"))]
+    #[cfg_attr(feature = "serde", serde(deserialize_with = "units::duration"))]
     pub url: Duration,
 }
 
@@ -67,7 +79,13 @@ impl Default for MaxLifetime {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
+#[cfg_attr(
+    feature = "serde",
+    serde(
+        deny_unknown_fields,
+        expecting = "settings such as `bucket`, `tenants` and `ops`"
+    )
+)]
 pub struct Rule {
     pub bucket: String,
     pub tenants: Vec<RuleTenant>,

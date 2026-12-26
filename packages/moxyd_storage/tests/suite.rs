@@ -769,6 +769,8 @@ fn filesystem_root_must_exist() {
     let err = new(missing.clone()).unwrap_err();
     assert!(err.to_string().contains("create it"), "{err}");
     assert!(!missing.exists());
+    // Shown on purpose, see the spec of `moxyd_config`, section 6.
+    assert!(err.to_string().contains(missing.to_str().unwrap()), "{err}");
 
     let file = dir.path().join("file");
     std::fs::write(&file, "").unwrap();

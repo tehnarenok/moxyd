@@ -369,7 +369,7 @@ let signed = moxyd.share(&template, days(1))?;
 
 - For input from a user, call `area.check`, not `moxyd.check`: a URL of another user belongs to moxyd too.
 - `check` proves where the URL points, not that the object exists. A made-up id only gives a broken image. Use `exists` where that matters.
-- `exists` sends `HEAD …/<type>/<id>` with its own read token for one minute. 404 is `false`, anything else unexpected is an error: "moxyd is down" is not "no such object". It has a timeout, and without `endpoint` it returns `InvalidConfig`.
+- `exists` sends `HEAD …/<type>/<id>` with its own read token for one minute, in the `Cookie` header like a browser. 404 is `false`, anything else unexpected is an error: "moxyd is down" is not "no such object". It has a timeout, and without `endpoint` it returns `InvalidConfig`.
 - Requests go only to `endpoint`, never to a URL from user input, and redirects are not followed. Otherwise a user could make the backend call internal services (SSRF).
 - `moxyd_auth` is a separate crate, because the proxy uses it too and must not get an HTTP client. TLS is a feature that is off by default, so that a backend in the same network needs no C dependencies.
 - Deleting comes in v2.

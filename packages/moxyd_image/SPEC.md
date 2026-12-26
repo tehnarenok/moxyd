@@ -9,7 +9,7 @@ The entry point is `ImageProcessor`. It is created once at startup and owns the 
 | In scope | Out of scope |
 |---|---|
 | Detecting the format, reading the dimensions | Storage, paths, HTTP, `Accept` |
-| Decoding, resizing, cropping, encoding | Choosing formats for a source, `sync` / `lazy` modes |
+| Decoding, resizing, cropping, encoding | Choosing formats for a source, `sync` / `lazy` modes: `moxyd_core` |
 | Limits on memory and parallel jobs | Sharing one generation between requests |
 | Fingerprint of a transformation | File names of variants |
 
@@ -177,7 +177,7 @@ pub struct ProcessedImage {
 ```
 
 - `ImageProcessor` is cheap to clone, and all clones share one queue. Create it **once** per process, otherwise the limits do not hold.
-- `TransformConfig` holds the settings of section 1. It is deserialized from the config and validated. `mode` and `formats` of a variant belong to the proxy.
+- `TransformConfig` holds the settings of section 1. It is deserialized from the config and validated. `mode` and `formats` of a variant belong to `moxyd_core`.
 - If one output fails, the others are still returned.
 - An empty `outputs` is an error. For dimensions alone, use `probe`.
 

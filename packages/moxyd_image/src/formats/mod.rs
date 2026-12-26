@@ -9,13 +9,16 @@ mod jpeg;
 mod png;
 mod webp;
 
+use serde::Deserialize;
+
 use crate::{
     error::{Error, Result},
     image::{Image, Orientation, Shape},
     processor::guard,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum SourceFormat {
     Jpeg,
     Png,
@@ -24,11 +27,16 @@ pub enum SourceFormat {
     Heic,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum OutputFormat {
     Jpeg,
     Png,
     Webp,
+}
+
+impl SourceFormat {
+    pub const ALL: [Self; 5] = [Self::Jpeg, Self::Png, Self::Gif, Self::Webp, Self::Heic];
 }
 
 impl OutputFormat {
@@ -203,6 +211,23 @@ mod tests {
                 assert!(encode(format, 1, side + 1).is_err(), "{format:?}");
             }
         }
+    }
+
+    #[test]
+    fn every_source_format_has_a_decoder() {
+        assert_eq!(DECODERS.map(Decoder::format), SourceFormat::ALL);
+    }
+
+    #[test]
+    fn formats_in_the_config() {
+        let source = |text| serde_json::from_value::<SourceFormat>(serde_json::json!(text));
+        assert_eq!(source("heic").unwrap(), SourceFormat::Heic);
+        assert!(source("HEIC").is_err());
+        assert!(source("*").is_err());
+
+        let output = |text| serde_json::from_value::<OutputFormat>(serde_json::json!(text));
+        assert_eq!(output("webp").unwrap(), OutputFormat::Webp);
+        assert!(output("gif").is_err());
     }
 
     #[test]

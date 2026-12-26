@@ -1,7 +1,6 @@
-mod units;
-
 use std::{fmt, num::NonZeroU32, str::FromStr, thread, time::Duration};
 
+use moxyd_types::units;
 use serde::{Deserialize, Deserializer, de};
 
 use crate::{
@@ -16,7 +15,11 @@ pub const MAX_CONFIG_SIDE: u32 = 16383;
 /// Limits of the whole process, `image_processing` in the config. Checked by
 /// `ImageProcessor::new`.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(
+    default,
+    deny_unknown_fields,
+    expecting = "settings such as `max_memory: 1GiB`"
+)]
 pub struct Limits {
     /// Images processed at once.
     pub max_jobs: usize,
@@ -57,7 +60,12 @@ impl Limits {
 /// How one variant is made. Validated when deserialized; one that is built in
 /// code is checked by `plan` and `ImageProcessor::process`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(remote = "Self", default, deny_unknown_fields)]
+#[serde(
+    remote = "Self",
+    default,
+    deny_unknown_fields,
+    expecting = "settings such as `width: 128`"
+)]
 pub struct TransformConfig {
     pub width: Option<u32>,
     pub height: Option<u32>,
@@ -330,7 +338,11 @@ impl<'de> Deserialize<'de> for Background {
 
 /// Quality per output format, from 1 to 100. PNG is lossless and has none.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(
+    default,
+    deny_unknown_fields,
+    expecting = "settings such as `jpeg: 80`"
+)]
 pub struct Quality {
     pub jpeg: Option<u8>,
     pub webp: Option<u8>,
@@ -429,26 +441,6 @@ mod tests {
     fn every_format_can_hold_the_largest_side() {
         let sides = OutputFormat::ALL.map(|format| encoder(format).max_side());
         assert_eq!(sides.into_iter().min(), Some(MAX_CONFIG_SIDE));
-    }
-
-    /// The proxy keeps `mode` and `formats` next to these settings.
-    #[test]
-    fn can_be_flattened_into_a_variant() {
-        #[derive(Deserialize)]
-        struct Variant {
-            mode: String,
-            #[serde(flatten)]
-            transform: TransformConfig,
-        }
-
-        let variant: Variant =
-            serde_json::from_value(json!({ "width": 80, "mode": "lazy", "aspect": "1:1" }))
-                .unwrap();
-        assert_eq!(variant.mode, "lazy");
-        assert_eq!(variant.transform.width, Some(80));
-
-        let invalid = json!({ "mode": "lazy", "aspect": "1:1" });
-        assert!(serde_json::from_value::<Variant>(invalid).is_err());
     }
 
     #[test]

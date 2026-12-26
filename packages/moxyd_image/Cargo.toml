@@ -12,6 +12,7 @@ internals = []
 [dependencies]
 bytes = "1.12.2"
 futures = "0.3.34"
+moxyd_types = { path = "../moxyd_types", features = ["serde"] }
 serde = { version = "1.0.229", features = ["derive"] }
 sha2 = "0.11.3"
 thiserror = "2.0.24"

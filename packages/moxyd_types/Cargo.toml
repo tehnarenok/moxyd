@@ -4,5 +4,15 @@ version = "0.1.0"
 edition = "2024"
 license.workspace = true
 
+[features]
+# Sizes and durations in the config.
+serde = ["dep:serde"]
+
 [dependencies]
+serde = { version = "1.0.229", optional = true }
 uuid = "1.29.0"
+
+[dev-dependencies]
+# Turns the feature on for tests, otherwise those of `units` would be skipped.
+moxyd_types = { path = ".", features = ["serde"] }
+serde_json = "1.0.157"

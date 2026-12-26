@@ -4,12 +4,11 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Deserializer, de};
 use zeroize::Zeroizing;
 
-/// Typed config. Loading files and expanding environment variables is up to the
-/// caller. Field names follow the root `SPEC.md`, section 2.
-#[derive(Clone, Debug, Default, Deserialize)]
+/// Typed config, filled in by `moxyd_config`. The parts that it can read as they
+/// are have `Deserialize`, and their names follow the root `SPEC.md`, section 2.
+#[derive(Clone, Debug, Default)]
 pub struct StorageConfig {
     pub storages: HashMap<String, BackendConfig>,
-    #[serde(default)]
     pub encryption: Option<EncryptionConfig>,
     pub buckets: HashMap<String, BucketConfig>,
 }
@@ -22,6 +21,7 @@ pub enum BackendConfig {
 }
 
 #[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields, expecting = "settings of an S3 storage")]
 pub struct S3Config {
     /// AWS when absent.
     #[serde(default)]
@@ -37,6 +37,7 @@ pub struct S3Config {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, expecting = "settings such as `path`")]
 pub struct FsConfig {
     pub path: PathBuf,
     #[serde(default)]
@@ -44,6 +45,7 @@ pub struct FsConfig {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, expecting = "settings `active_key` and `keys`")]
 pub struct EncryptionConfig {
     /// Key for new files.
     pub active_key: u32,
@@ -52,18 +54,17 @@ pub struct EncryptionConfig {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, expecting = "settings `id` and `key`")]
 pub struct EncryptionKey {
     pub id: u32,
     pub key: SecretKey,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct BucketConfig {
     pub storage: String,
-    #[serde(default)]
     pub encryption: bool,
     /// Lets an encrypted bucket return files that were stored unencrypted.
-    #[serde(default)]
     pub allow_plaintext: bool,
 }
 
@@ -118,38 +119,54 @@ impl fmt::Debug for S3Config {
 mod tests {
     use super::*;
 
-    const CONFIG: &str = r#"{
-        "storages": {
-            "local": { "type": "fs", "path": "/data" },
-            "cloud": {
-                "type": "s3", "endpoint": "http://localhost", "bucket": "media",
-                "access_key": "visible-id", "secret_key": "visible-secret", "prefix": "prod"
-            }
-        },
-        "encryption": {
-            "active_key": 1,
-            "keys": [{ "id": 1, "key": "QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI=" }]
-        },
-        "buckets": { "family": { "storage": "local", "encryption": true, "ttl": "never" } }
+    const STORAGES: &str = r#"{
+        "local": { "type": "fs", "path": "/data" },
+        "cloud": {
+            "type": "s3", "endpoint": "http://localhost", "bucket": "media",
+            "access_key": "visible-id", "secret_key": "visible-secret", "prefix": "prod"
+        }
     }"#;
+    const ENCRYPTION: &str = r#"{
+        "active_key": 1,
+        "keys": [{ "id": 1, "key": "QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI=" }]
+    }"#;
+
+    fn config() -> StorageConfig {
+        StorageConfig {
+            storages: serde_json::from_str(STORAGES).unwrap(),
+            encryption: Some(serde_json::from_str(ENCRYPTION).unwrap()),
+            buckets: HashMap::new(),
+        }
+    }
 
     #[test]
     fn deserializes_the_documented_shape() {
-        let config: StorageConfig = serde_json::from_str(CONFIG).unwrap();
+        let config = config();
 
         assert!(matches!(&config.storages["local"], BackendConfig::Fs(_)));
         assert!(matches!(&config.storages["cloud"], BackendConfig::S3(_)));
-        assert!(config.buckets["family"].encryption);
-        assert!(!config.buckets["family"].allow_plaintext);
 
         let key = &config.encryption.unwrap().keys[0].key;
         assert_eq!(key.as_bytes(), [0x42; 32]);
     }
 
     #[test]
+    fn unknown_fields() {
+        for field in [r#""path""#, r#""endpoint""#] {
+            let text = STORAGES.replacen(field, &format!(r#""typo": 1, {field}"#), 1);
+            let err = serde_json::from_str::<HashMap<String, BackendConfig>>(&text).unwrap_err();
+            assert!(err.to_string().contains("typo"), "{err}");
+        }
+        for field in [r#""active_key""#, r#""id""#] {
+            let text = ENCRYPTION.replacen(field, &format!(r#""typo": 1, {field}"#), 1);
+            let err = serde_json::from_str::<EncryptionConfig>(&text).unwrap_err();
+            assert!(err.to_string().contains("typo"), "{err}");
+        }
+    }
+
+    #[test]
     fn debug_hides_secrets() {
-        let config: StorageConfig = serde_json::from_str(CONFIG).unwrap();
-        let text = format!("{config:?}");
+        let text = format!("{:?}", config());
 
         assert!(!text.contains("visible"), "{text}");
         assert!(!text.contains("66, 66"), "{text}");

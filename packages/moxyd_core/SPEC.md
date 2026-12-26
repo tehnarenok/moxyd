@@ -1,0 +1,380 @@
+# moxyd_core specification
+
+Status: draft, 2026-12-26
+
+Everything that is moxyd, but not HTTP: who may do what, how an upload is stored, how a variant is found or made.
+
+**The line:** "may this be done?" and "what is returned?" is decided here. "How does it look in a request or response?" is decided in `moxyd_proxy`.
+
+| In scope | Out of scope |
+|---|---|
+| Access: tokens, `private` / `public`, issuer rules, TTL, `serve_orig` | Where a token is in a request: `moxyd_proxy` |
+| Upload: type, limits, order of writes, `_meta` | Paths, encryption: `moxyd_storage` |
+| Which variant in which format, making and storing it | Decoding and encoding: `moxyd_image` |
+| Memory for images outside of `moxyd_image`, time limits | The config file, inheritance: `moxyd_config` |
+| Own background tasks and their end | Export of logs, metrics and traces: `moxyd_cli` |
+
+**Principles**
+
+- **No way around the access check.** Every function that a client can reach takes `Credentials`. There is no "is it allowed?" function that somebody could forget to call.
+- Whatever can be refused is refused before the storage is asked.
+- No caches. Two things are shared for a short time only: running generations and the memory limit.
+- `CoreConfig` is final. Nothing in it means "inherited".
+
+## 1. API
+
+```rust
+/// Cheap to clone.
+pub struct Core;
+
+impl Core {
+    pub fn new(config: CoreConfig) -> Result<Self>;
+    /// For startup: are all storages reachable?
+    pub async fn check(&self) -> Result<()>;
+
+    /// `size` is the announced one, for an early refusal.
+    pub async fn upload<S>(&self, area: &UploadPath, credentials: &Credentials<'_>, size: Option<u64>, body: S) -> Result<Uploaded>
+    where S: Stream<Item = Result<Bytes, BoxError>> + Send + 'static;
+
+    /// No I/O. Everything that can be decided without the storage.
+    pub fn open(&self, path: &ObjectPath, credentials: &Credentials<'_>, accepted: &[OutputFormat]) -> Result<Found>;
+    pub async fn exists(&self, object: &ObjectId, credentials: &Credentials<'_>) -> Result<bool>;
+
+    /// Refuses new work and waits for running tasks.
+    pub async fn shutdown(&self, timeout: Duration);
+}
+
+/// As they were in the request, unchecked.
+#[derive(Default)]
+pub struct Credentials<'a> {
+    pub query: &'a str,                   // may contain a signature
+    pub upload_token: Option<&'a str>,    // `?token=`
+    pub cookies: Vec<&'a str>,            // the proxy limits their number
+}
+
+pub struct Uploaded {
+    pub object: ObjectId,
+    pub content_type: &'static str,
+    pub size: u64,
+    pub serves_orig: bool,
+    pub info: MediaInfo,
+}
+
+/// What is known only for one kind of media. A new kind is a new entry here.
+#[non_exhaustive]
+pub enum MediaInfo {
+    File,
+    Image { width: u32, height: u32, variants: Vec<UploadedVariant> },   // name and formats
+}
+
+pub struct Found;
+
+impl Found {
+    /// `None` if the format depends on the source, see section 4.
+    pub fn etag(&self) -> Option<&str>;
+    pub fn grant(&self) -> GrantedBy;                 // Public | SignedUrl | Token
+    /// When the object or the access ends, whichever is first.
+    pub fn expires_at(&self) -> Option<SystemTime>;
+    /// Resolves when the headers are known. The content is the stream in `Read::body`.
+    pub async fn read(self, range: impl RangeBounds<u64>) -> Result<Read>;
+}
+
+pub struct Read {
+    pub etag: String,
+    pub content_type: String,
+    pub media: MediaType,
+    pub extension: Option<&'static str>,  // for the name of a download
+    pub size: u64,
+    pub range: Range<u64>,
+    pub body: BoxStream<'static, Result<Bytes>>,   // read from the storage while it is sent
+}
+```
+
+Reading has two steps, so that a refusal and `304` cost no request to the storage:
+
+```rust
+let found = core.open(&path, &credentials, &accepted)?;
+if matches(if_none_match, found.etag()) { return not_modified(&found); }
+let read = found.read(range).await?;      // size, type and ETag
+Body::from_stream(read.body)              // the content, never collected in memory
+```
+
+The time comes from a clock inside of `Core` that tests can set.
+
+## 2. Config
+
+Every type is declared in the crate that uses it. `CoreConfig` only puts them together, and declares what no other crate needs: tenants, TTL, the rules for files, and the variants. `moxyd_image` only transforms, it does not know which outputs belong to a variant. It is filled in by [`moxyd_config`](../moxyd_config/SPEC.md), which also handles inheritance and defaults.
+
+```rust
+pub struct CoreConfig {
+    pub storage: StorageConfig,           // moxyd_storage
+    pub image_limits: Limits,             // moxyd_image
+    pub issuers: Vec<Issuer>,             // moxyd_auth
+    pub limits: CoreLimits,
+    pub buckets: HashMap<String, Bucket>,
+}
+
+pub struct CoreLimits {
+    /// Encoded source images in memory: uploads, and originals read for variants.
+    pub source_memory: u64,               // 256MiB
+    /// Longest pause between two parts of an upload.
+    pub upload_idle_timeout: Duration,    // 30s
+    /// Longest upload of an image, because it is held in memory. Files have none.
+    pub image_upload_timeout: Duration,   // 5m
+    /// Longest read or write of one image file. Then its memory is given back.
+    pub image_storage_timeout: Duration,  // 60s
+}
+
+pub struct Bucket {
+    pub require_tenant: bool,
+    pub files: Option<Files>,             // None: disabled
+    pub images: Option<Images>,           // None: disabled
+    pub no_tenant: Access,                // for objects without a tenant
+    pub tenants: HashMap<String, Tenant>,
+}
+
+pub struct Tenant {
+    pub parameter: Option<Parameter>,
+    pub access: Access,
+}
+
+pub struct Parameter { /* name, pattern */ }
+
+impl Parameter {
+    /// `pattern` always matches the whole value.
+    pub fn new(name: &str, pattern: &str) -> Result<Self>;
+}
+
+pub struct Access {
+    pub visibility: Visibility,           // Private | Public
+    pub ttl: Option<Duration>,            // None: never expires
+    pub serve_orig: bool,                 // images only
+}
+
+pub struct Files {
+    pub max_size: u64,
+    pub allow: Option<Vec<String>>,       // None: every type
+    pub unknown: Unknown,                 // Deny | Allow
+}
+
+pub struct Images {
+    pub max_size: u64,
+    pub max_pixels: u64,
+    pub variants: HashMap<String, Variant>,
+}
+
+pub struct Variant {
+    pub mode: Mode,                       // Sync | DefaultSync | Lazy
+    /// For every source format, in order of preference. Never empty.
+    pub outputs: HashMap<SourceFormat, Vec<Output>>,   // moxyd_image::Output
+}
+```
+
+`Core::new` creates `Storage`, `ImageProcessor` and `Verifier`, whose constructors check their parts, and rejects names in `files.allow` that it cannot detect. Tests build a `CoreConfig` directly.
+
+## 3. Access
+
+The same order for `open`, `exists` and `upload`:
+
+1. The bucket exists, and `files` or `images` is enabled in it. Otherwise `NotFound`.
+2. The tenant exists, has a value exactly if it has a parameter, and the value matches the pattern. Otherwise `NotFound`. An upload without a tenant while `require_tenant` is on is `BadRequest`.
+3. The credentials, see below. `Unauthorized` or `Forbidden`.
+4. Only for objects: not expired (creation time from the UUIDv7 + `ttl`), and `serve_orig` for the original of an image. Otherwise `NotFound`.
+5. The variant exists in the config, and an explicit format is one of its formats. Otherwise `NotFound`.
+
+**Which credentials count**
+
+| Operation | Public | Private |
+|---|---|---|
+| `open` | None needed, none checked | A signature in `query`. If there is none: `cookies` |
+| `exists` | None needed | `cookies`. Never a signature |
+| `upload` | `upload_token` always, also in a public bucket | The same |
+
+- If there is a signature, only it is checked. There is no fallback to the cookies.
+- Of several cookies, one that covers the request is enough. If none does: `Forbidden` if at least one is valid, otherwise `Unauthorized`.
+- `Unauthorized` holds the reason from `moxyd_auth` for the log. The client never sees it.
+
+## 4. Reading
+
+### Which format
+
+A variant without an explicit format gets the first of its formats that is in `accepted`, otherwise the last one. The list of formats depends on the format of the **uploaded** image: PNG can become `[webp, png]`, everything else `[webp, jpeg]`. The config has the lists, but only `_meta` knows which one applies to this image.
+
+- Make the choice for **every** source format. If all give the same result, it is known without the storage. With browsers that accept WebP this is the normal case, and `_meta` is not needed.
+- If not, `etag()` is `None`, and `read` loads `_meta` first.
+
+### Variant
+
+1. Read its file. If it is there, that was all: **no `_meta`, two requests to S3**.
+2. If not, load `_meta`, once per variant and only before generating it. It says whether the object exists (otherwise `NotFound`), the source format and the dimensions. So a wrong format or a size that WebP cannot hold is found without reading the whole original.
+3. An explicit format that is not in the list for this source is `NotFound`. A format that cannot hold the size (`moxyd_image::plan`) is skipped, and the next one of the list is tried from step 1. If the format was explicit: `NotFound`.
+4. Generate it, section 6.
+
+The result can have another format than `Found` expected. `Read::etag` is always right, so the proxy compares it once more.
+
+### Original
+
+`_orig` and `_meta` are read in parallel: `_meta` has the content type. Ranges are supported only here.
+
+### ETag
+
+```
+etag = base64url(first 16 bytes of SHA-256("<uuid>/<file name>"))
+```
+
+It is a hash of the name, not of the content, so it needs no storage. A file name includes the fingerprint of all settings, and originals never change, so it is still a strong ETag. Because of the hash, clients do not see how files are named and cannot rely on it.
+
+## 5. Upload
+
+`UploadPath` is bucket, tenant and media type. The id is made here, **the only place that creates UUIDs**, after the access check.
+
+### Files
+
+1. Collect the first bytes, at most 8 KiB, and detect the type. Check `allow` and `unknown`.
+2. Stream into `_orig`. Count the size and compute SHA-256 on the way. Above the limit (the smaller of `files.max_size` and `max_size` of the token) the stream fails, and `moxyd_storage` leaves nothing behind.
+3. Write `_meta`. If that fails, delete the object.
+
+### Images
+
+Images are at most a few megabytes and are needed as a whole, so they are collected in memory. A bad image is refused before anything is stored.
+
+1. Collect the body within the memory limit of section 7. The same limits of size.
+2. Detect the format. Only the formats of `moxyd_image`; the size from `probe` must be within `max_pixels`.
+3. Process the outputs of variants with `sync` (all formats) and `default_sync` (the first one), in **one** job.
+4. Write `_orig` and the results in parallel, then `_meta`. Each result is written as soon as it is ready, and no write takes longer than `image_storage_timeout`.
+5. If `_orig` or `_meta` fails, delete the object, and the upload fails. If a variant fails, only log it: it is made at the first request.
+
+What a failure in step 3 means:
+
+| Error of `moxyd_image` | Upload |
+|---|---|
+| `InvalidImage`, `UnsupportedFormat` | Refused, nothing is stored |
+| `TooLarge`, `Busy`, `Encode` | Goes on without these variants |
+
+- A large photo is therefore always kept, even if a full-size WebP of it does not fit into `max_job_memory`.
+- If all variants are `lazy`, only the header was read. A damaged image is then noticed at the first request of a variant.
+
+### Both
+
+- `_meta` is always last: an object exists only if it has one.
+- An upload is a task of `Core` that reads the body. If the client goes away before the last byte, the body fails and nothing is stored. If it goes away later, the upload is finished.
+- What a crash leaves behind (`_orig` without `_meta`) is removed by `gc`.
+- The name that the file had on the user's device is not stored. A backend that needs it keeps it next to the id.
+
+### Types
+
+A table in this crate: name for the config, MIME type, extension, signature. Images use `moxyd_image::detect`. Everything else comes from a pure Rust crate for signatures (candidate: `infer`), limited to the types of the table, so that an update cannot change what is allowed. Unknown content is `application/octet-stream`. The `Content-Type` of the client is ignored.
+
+## 6. Generating a variant
+
+1. **One generation for all.** A map from object and file name to the running task. Whoever finds an entry waits for the same result.
+2. Take memory for the original, section 7, and read `_orig` completely.
+3. `ImageProcessor::process` with this one output.
+4. Give the encoded bytes to everyone who waits, and write them to the storage at the same time, for at most `image_storage_timeout`. Nobody waits for the write, and if it fails, it is only logged.
+5. Remove the entry from the map after the write, so that a request in between does not start again.
+
+- It is a task of `Core` and **goes on if all clients go away**: the work is almost done, and the next request needs it.
+- An error goes to all who wait. It is not remembered, the next request tries again.
+- The result keeps its part of the memory of `moxyd_image` until the last copy of its bytes is dropped: by the write and by the slowest client. Both have a time limit, the second one in `moxyd_proxy`.
+- A task handles one image. It never starts a second one while it holds results.
+
+## 7. Memory
+
+| What | Limit |
+|---|---|
+| Decoded pixels and encoded results | `image_processing.max_memory`, in `moxyd_image` |
+| Encoded sources: images being uploaded, originals read for variants | `source_memory` |
+| Files | One part of a multipart upload each, in `moxyd_storage` |
+
+- `source_memory` is a semaphore. The permit is attached to the bytes and is returned when the last copy is dropped, never earlier, as in `moxyd_image`.
+- If the size is known (`Content-Length`, or the size of `_orig`), all of it is taken at once. Otherwise it grows with the data.
+- **Nobody waits for it.** If it is not enough, the request fails with `Busy`. Many uploads that wait for each other while holding a part could never finish.
+- `source_memory` must be at least the largest `images.max_size`, otherwise such an image could never be uploaded. `Core::new` checks this.
+
+## 8. `_meta`
+
+JSON, encrypted like every other file if the bucket is:
+
+```json
+{
+  "version": 1,
+  "bucket": "my-bucket", "tenant": "users", "value": "123",
+  "type": "images",
+  "content_type": "image/heic",
+  "size": 2417733,
+  "sha256": "9f86d081…",
+  "image": { "width": 4284, "height": 5712 }
+}
+```
+
+- `tenant`, `value` and `image` are absent if there is nothing to say. Another kind of media gets its own field next to `image`. Dimensions are after EXIF orientation.
+- Written once, never changed. Unknown fields are ignored when reading, so a newer moxyd can add some. An unknown `version` is an error.
+- If bucket, tenant, value or type do not match the path, the object is `NotFound`, and an error is logged: somebody has moved files.
+
+## 9. Errors
+
+| Error | Meaning |
+|---|---|
+| `InvalidConfig` | `Core::new` |
+| `BadRequest(reason)` | For example no tenant while `require_tenant` is on |
+| `Unauthorized(reason)` | No, invalid or expired credentials |
+| `Forbidden` | Valid, but not for this |
+| `NotFound` | Unknown, expired or missing. Never says which |
+| `TooLarge` | Size or pixels above the limit |
+| `TypeNotAllowed` | Type is not in `allow`, or not an image. Also content that `moxyd_storage` reserves |
+| `InvalidImage` | Cannot be decoded |
+| `RangeNotSatisfiable { size }` | From `moxyd_storage` |
+| `Timeout` | The client was too slow |
+| `Input` | The body of the client failed, usually because it went away |
+| `Busy` | Memory or the image queue is full, or `shutdown` was called |
+| `Storage(source)` | The storage failed, or a file is damaged |
+
+`Storage` is logged here with its source, because the client gets no details. Nothing else is logged as an error: refusals are normal.
+
+## 10. Shutdown
+
+`shutdown` refuses new uploads and generations with `Busy`, waits for running tasks up to `timeout`, and logs how many were stopped. Reads of existing files are not tasks and are the responsibility of the proxy.
+
+## 11. Changes in other crates
+
+| Crate | Change | Why |
+|---|---|---|
+| `moxyd_auth` | `UploadPath { bucket, tenant, media }` and the path of an object without a name, with `parse` and `build` next to `ObjectPath` | One parser for all paths. The SDK builds upload URLs from it |
+| `moxyd_config` | Section `limits` of the config file, `CoreConfig` | New options |
+
+## 12. Structure
+
+```
+src/
+  lib.rs       Core
+  access/      section 3
+  config/      CoreConfig and its types
+  error/
+  generate/    section 6: running tasks, waiting
+  memory/      source_memory, bytes with a permit
+  meta/        section 8
+  read/        Found, Read, ETag, choice of the format
+  types/       table of file types
+  upload/      files, images
+```
+
+## 13. Tests
+
+With a filesystem storage in a temporary folder, a storage that can be made slow or broken, and a clock that can be set.
+
+- **Access:** a table of every operation × public / private × no, wrong, expired, foreign and valid credentials of every kind. Several cookies. The order of section 3, for example an expired object of another user is `Forbidden`, not `NotFound`.
+- **TTL:** the last valid second; a changed TTL applies to old objects.
+- **No storage access** for refusals and for `open`: a storage that fails on every call.
+- **Requests:** a stored variant needs no `_meta`; counted.
+- **Formats:** the table of source formats × `accepted` × lists; `etag()` is `None` exactly when the choice depends on the source; WebP above 16383 pixels.
+- **Upload:** limits to the byte, with and without an announced size; a lower limit in the token; types; a client that goes away before and after the last byte; a failure of each write; nothing or everything is left.
+- **One generation:** 100 requests at once decode once. All of them go away: the variant is stored. An error reaches all, and the next request tries again.
+- **Slow storage:** writes take 10 seconds, many uploads at once. Memory stays below the limits, the rest gets `Busy`, and everything works again afterwards. Measured with a counting allocator, as in `moxyd_image`.
+- **Shutdown:** waits for a running generation, refuses a new one, stops at the timeout.
+- **`_meta`:** a stored sample must always be readable; one of another object is refused.
+
+## 14. Later
+
+- Spans, metrics and logs for all crates, as one task. Until then only `warn!` and `error!` where nobody else would see a problem.
+- `export`, still in v1 (step 6 of the plan). `gc`, `list` and `verify` in v2. They need listing in `moxyd_storage`, and take no `Credentials`: only `moxyd_cli` calls them.
+- Deleting one object over HTTP, v2.

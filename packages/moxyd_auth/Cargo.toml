@@ -7,7 +7,7 @@ license.workspace = true
 [features]
 # Lets the proxy read issuers from its config. Tokens need the dependency of the
 # same name anyway.
-serde = []
+serde = ["moxyd_types/serde"]
 
 [dependencies]
 base64 = "0.23.1"

@@ -5,6 +5,8 @@
 
 mod names;
 mod object;
+#[cfg(feature = "serde")]
+pub mod units;
 
 pub use names::{is_name, is_url_variant, is_value, is_variant_file};
 pub use object::{InvalidField, MediaType, ObjectId, Tenant};
