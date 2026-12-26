@@ -2,18 +2,39 @@
 
 Date: 2026-12-26. Reviewed against [`SPEC.md`](SPEC.md).
 
-**Result:** no bugs found. One new limit was needed, the rest makes the code easier to read and safer to extend. All findings of both reviews are fixed.
+**Result:** all findings are fixed.
 
-**Checked after the fixes:** all 62 tests and the memory test pass, `clippy` and `fmt` are clean. For 12 test images in 3 output formats, results, estimates and fingerprints are identical to those before the changes.
+**Checked after the fixes:** all 65 tests and the memory test pass, `clippy` and `fmt` are clean. For 12 test images in 3 output formats, results and fingerprints are identical to those before the changes.
 
 | # | Finding | Priority |
 |---|---|---|
+| 5 | Results are not counted once the job has ended | Done |
 | 1 | One image can take all the memory | Done |
 | 2 | `MAX_CONFIG_SIDE` is not checked against the formats | Done |
 | 3 | Rounding with magic numbers | Done |
 | 4 | File formats are parsed with magic numbers | Done |
 
 None of these changes the output, so `PIPELINE_VERSION` stays the same.
+
+## [x] 5. Results are not counted once the job has ended
+
+`src/processor/mod.rs`
+
+**Rule:** a memory permit must not be released before the memory that it stands for. This was true for pixels and buffers, but not for the encoded results: they waited for the caller while their permits were already free. With a storage slower than the encoder, nothing limited them.
+
+| Probe | Limit | Before | After |
+|---|---|---|---|
+| Many jobs, results not written yet | `max_memory` 64 MiB | 228 MiB after 40 jobs, growing | 48 MiB, then `Busy` |
+
+**Fixed:**
+
+- Every result takes its own part of the permit with it (`Permits::attach`) and returns it with the last copy of its bytes.
+- The estimate includes all results: `Encoder::result`, measured in `benches/constants.rs`.
+- A result above its estimate takes free memory, or fails with `Busy`. It never waits, that could deadlock.
+
+**Tests:** `results_hold_their_memory_until_they_are_dropped`, `a_slow_reader_stops_new_jobs`, `a_result_above_the_estimate_takes_free_memory_or_fails`, and a job with ten large outputs in `tests/memory.rs`.
+
+**For `moxyd_core`:** write results with a timeout, drop them as soon as they are written, and never start a second image while holding results of the first. Test it with a storage that takes 10 seconds per write and many uploads at once: memory stays below the limit, extra uploads get 503, and everything works again when the storage recovers.
 
 ## [x] 1. One image can take all the memory
 

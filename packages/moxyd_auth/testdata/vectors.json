@@ -1,0 +1,47 @@
+{
+  "secret": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+  "key_id": "backend-1",
+  "issued_at": 1798189200,
+  "expires_at": 1798192800,
+  "derivation": {
+    "day": 20812,
+    "day_key": "a5daa3565ab1a06613913f4e59e797c7d1fe52ccdd78e50b177a9a0cef5bcaf0",
+    "token_key": "734581795a78a08a9754ccc6a24daed894dc4401b46b716f2844ae2a0428bc42",
+    "url_key": "3722944ea08d296cc69f10d5eaf607d0a426f302146d015c3e9a93d0fb813877"
+  },
+  "signed_urls": [
+    {
+      "path": "/my-bucket/users/123/images/01a2a995-da60-7000-8000-000000000001/small",
+      "sig": "PWM2e7fxXWBGvW_UK1STLjiSpjaNewmKiyYaCgS8az0"
+    },
+    {
+      "path": "/my-bucket/users/123/images/01a2a995-da60-7000-8000-000000000001/*",
+      "sig": "AItHP71Q8XhBIWz7qPhoEdMeZn7kwNuY6YTd3yGMlsk"
+    }
+  ],
+  "tokens": [
+    {
+      "kind": "read",
+      "bucket": "my-bucket",
+      "tenant": "users",
+      "value": "123",
+      "token": "v1.backend-1.1798189200.1798192800.eyJyZWFkIjpbWyJteS1idWNrZXQiLCJ1c2VycyIsIjEyMyJdXX0.DSJ1hgs1WqrNebXmAIAfTPLcavrpsrEyx0VNPs4_5c0"
+    },
+    {
+      "kind": "write",
+      "bucket": "my-bucket",
+      "tenant": "users",
+      "value": "123",
+      "type": "images",
+      "max_size": 1048576,
+      "token": "v1.backend-1.1798189200.1798192800.eyJ3cml0ZSI6eyJ0byI6WyJteS1idWNrZXQiLCJ1c2VycyIsIjEyMyJdLCJ0eXBlIjoiaW1hZ2VzIiwibWF4X3NpemUiOjEwNDg1NzZ9fQ.cYdTUyDtsR6otyecmElIoFJKISYYvdhsfzWYQJluNG4"
+    },
+    {
+      "kind": "delete",
+      "bucket": "my-bucket",
+      "tenant": "users",
+      "value": "123",
+      "token": "v1.backend-1.1798189200.1798192800.eyJkZWxldGUiOlsibXktYnVja2V0IiwidXNlcnMiLCIxMjMiXX0.oRe5iRpgRoxCeLokwykeVQ4j3NiC4luKkGTAdx9-I08"
+    }
+  ]
+}

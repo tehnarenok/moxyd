@@ -5,6 +5,7 @@ use std::{collections::HashMap, ops::RangeBounds, pin::pin, sync::Arc};
 
 use bytes::{Bytes, BytesMut};
 use futures::{Stream, StreamExt, future::try_join_all};
+use moxyd_types::{ObjectId, is_name};
 use opendal::Writer;
 
 use self::backend::Backend;
@@ -15,7 +16,7 @@ use crate::{
     crypto::{Encryptor, Keyring, MAGIC},
     error::{BoxError, Error, Result},
     path::join,
-    tree::{ObjectId, ObjectKey, is_name},
+    tree::{ObjectKey, object_dir, uuid_dir},
 };
 
 /// Cheap to clone and safe to share between tasks.
@@ -160,9 +161,9 @@ impl Storage {
     /// Deletes the whole upload with all its parts. `_meta` goes last, so an
     /// interrupted deletion can be repeated. A missing object is not an error.
     pub async fn delete(&self, object: &ObjectId) -> Result<()> {
-        object.validate()?;
+        object.validate().map_err(Error::invalid_object)?;
         let backend = &self.bucket(object)?.backend;
-        let dir = object.dir(&backend.prefix);
+        let dir = object_dir(object, &backend.prefix);
         let meta = join([dir.as_str(), META_FILE]);
 
         let mut files = backend.list_files(&dir).await?;
@@ -172,7 +173,7 @@ impl Storage {
 
         backend.remove_empty_dir(&dir).await?;
         backend
-            .remove_empty_dir(&object.uuid_dir(&backend.prefix))
+            .remove_empty_dir(&uuid_dir(object, &backend.prefix))
             .await
     }
 

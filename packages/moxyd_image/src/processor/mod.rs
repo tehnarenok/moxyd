@@ -51,6 +51,10 @@ pub struct Processed {
     pub source: ImageInfo,
     /// Yields each result as soon as it is ready, not in the order of
     /// `outputs`. An error belongs to one output, the others still follow.
+    ///
+    /// Results count towards `max_memory` until the last copy of their bytes is
+    /// dropped. Write them with a timeout, and do not start another image while
+    /// holding them, otherwise it can fail with `Busy`.
     pub images: BoxStream<'static, Result<ProcessedImage>>,
 }
 
@@ -112,12 +116,59 @@ struct Permits {
     _job: OwnedSemaphorePermit,
 }
 
-impl Permits {
+/// The memory of one job. A trait only for tests.
+trait Budget {
     /// Returns all memory above `needed` bytes, so that the next job can start.
+    fn shrink_memory(&mut self, needed: u64);
+
+    /// Gives a result its own part of the memory, which is returned when the
+    /// last copy of the bytes is dropped, however long that takes. `rest` is
+    /// what the job itself still uses.
+    ///
+    /// A result can be larger than estimated. It then gets more memory if some
+    /// is free, and fails with `Busy` if not: waiting for it could block forever.
+    fn attach(&mut self, bytes: Vec<u8>, rest: u64) -> Result<Bytes>;
+}
+
+impl Budget for Permits {
     fn shrink_memory(&mut self, needed: u64) {
-        let needed = usize::try_from(needed.div_ceil(MEMORY_UNIT)).unwrap_or(usize::MAX);
-        let unused = self.memory.num_permits().saturating_sub(needed);
+        let unused = self.memory.num_permits().saturating_sub(units(needed));
         drop(self.memory.split(unused));
+    }
+
+    fn attach(&mut self, bytes: Vec<u8>, rest: u64) -> Result<Bytes> {
+        let own = units(bytes.capacity() as u64);
+        let missing = own
+            .saturating_add(units(rest))
+            .saturating_sub(self.memory.num_permits());
+        if missing > 0 {
+            let missing = u32::try_from(missing).map_err(|_| Error::Busy)?;
+            let semaphore = self.memory.semaphore().clone();
+            let more = semaphore.try_acquire_many_owned(missing);
+            self.memory.merge(more.map_err(|_| Error::Busy)?);
+        }
+        Ok(Bytes::from_owner(Held {
+            bytes,
+            _memory: self.memory.split(own),
+        }))
+    }
+}
+
+/// Permits for this many bytes.
+fn units(bytes: u64) -> usize {
+    usize::try_from(bytes.div_ceil(MEMORY_UNIT)).unwrap_or(usize::MAX)
+}
+
+/// A result together with its memory permit. Fields are dropped in this order,
+/// so the permit is never released before the memory.
+struct Held {
+    bytes: Vec<u8>,
+    _memory: Option<OwnedSemaphorePermit>,
+}
+
+impl AsRef<[u8]> for Held {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
     }
 }
 
@@ -226,7 +277,7 @@ impl ImageProcessor {
         };
         self.inner.workers.send(move || {
             let mut permits = permits;
-            work.run(decoded, |needed| permits.shrink_memory(needed));
+            work.run(decoded, &mut permits);
         });
 
         // Only a panic outside of the codecs drops the sender.
@@ -337,8 +388,7 @@ struct Work {
 }
 
 impl Work {
-    /// `shrink_memory` is told how much memory is still needed after decoding.
-    fn run(self, decoded: oneshot::Sender<Result<()>>, shrink_memory: impl FnOnce(u64)) {
+    fn run(self, decoded: oneshot::Sender<Result<()>>, permits: &mut impl Budget) {
         let Self {
             data,
             decoder,
@@ -358,7 +408,7 @@ impl Work {
                 return;
             }
         };
-        shrink_memory(estimate_decoded(
+        permits.shrink_memory(estimate_decoded(
             source.memory(),
             source.shape(),
             &pipelines,
@@ -373,7 +423,7 @@ impl Work {
         order.sort_by_key(|&index| first(index));
 
         let mut current: Option<(usize, Cow<Image>)> = None;
-        for index in order {
+        for (done, &index) in order.iter().enumerate() {
             if results.is_closed() {
                 return;
             }
@@ -398,15 +448,30 @@ impl Work {
                 continue;
             };
 
-            let result = guard(|| pipeline.encode(image)).map(|bytes| {
+            let result = guard(|| pipeline.encode(image)).and_then(|mut bytes| {
+                bytes.shrink_to_fit();
+                let size = bytes.len() as u64;
                 let (width, height) = image.shape().size();
-                ProcessedImage {
+
+                // The pictures are still there, and other outputs may follow.
+                let shared = match image {
+                    Cow::Owned(image) => image.memory(),
+                    Cow::Borrowed(_) => 0,
+                };
+                let live = source.memory() + shared;
+                let next = order[done + 1..].iter().map(|&index| &pipelines[index]);
+                let rest = match next.len() {
+                    0 => live,
+                    _ => live.max(estimate_decoded(source.memory(), source.shape(), next)),
+                };
+
+                Ok(ProcessedImage {
                     index,
                     width,
                     height,
-                    size: bytes.len() as u64,
-                    body: stream::iter([Ok(Bytes::from(bytes))]).boxed(),
-                }
+                    size,
+                    body: stream::iter([Ok(permits.attach(bytes, rest)?)]).boxed(),
+                })
             });
             let _ = results.send(result);
         }

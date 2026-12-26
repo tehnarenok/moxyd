@@ -89,8 +89,10 @@ pub trait Encoder: Sync {
     fn format(&self) -> OutputFormat;
     fn max_side(&self) -> u32;
     fn supports_alpha(&self) -> bool;
-    /// Working memory of `encode` with the result, without the image itself.
+    /// Working memory of `encode`, without the image itself.
     fn memory(&self, shape: Shape, quality: Option<u8>) -> u64;
+    /// Size of the result, for photos. Noise can need more.
+    fn result(&self, shape: Shape, quality: Option<u8>) -> u64;
     /// An image with alpha is passed only if `supports_alpha`.
     fn encode(&self, image: &Image, quality: Option<u8>) -> Result<Vec<u8>>;
 }

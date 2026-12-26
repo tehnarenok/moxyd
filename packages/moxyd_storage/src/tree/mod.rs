@@ -1,37 +1,10 @@
-use uuid::{Uuid, Variant};
+use moxyd_types::{DEFAULT_TENANT, MediaType, ORIG_NAME, ObjectId, is_variant_file};
 
 use crate::{
-    constants::{
-        DATA_DIR, DEFAULT_TENANT, FILES_DIR, IMAGES_DIR, MAX_NAME_LEN, MAX_VALUE_LEN,
-        MAX_VARIANT_LEN, META_FILE, NO_VALUE, ORIG_FILE,
-    },
+    constants::{DATA_DIR, FILES_DIR, IMAGES_DIR, META_FILE, NO_VALUE},
     error::{Error, Result},
     path::{join, join_dir},
 };
-
-/// One upload.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct ObjectId {
-    pub bucket: String,
-    /// `None` is the built-in default tenant.
-    pub tenant: Option<Tenant>,
-    pub media: MediaType,
-    /// UUIDv7.
-    pub id: Uuid,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct Tenant {
-    pub name: String,
-    /// `None` for a tenant without a parameter.
-    pub value: Option<String>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum MediaType {
-    Files,
-    Images,
-}
 
 /// One stored file of an upload.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -48,122 +21,67 @@ pub enum Part {
     Variant(String),
 }
 
-impl MediaType {
-    fn dir(self) -> &'static str {
-        match self {
-            Self::Files => FILES_DIR,
-            Self::Images => IMAGES_DIR,
-        }
-    }
-}
-
 impl Part {
     /// Also a part of the key derivation, see `crypto`.
     pub(crate) fn file_name(&self) -> &str {
         match self {
-            Self::Orig => ORIG_FILE,
+            Self::Orig => ORIG_NAME,
             Self::Meta => META_FILE,
             Self::Variant(name) => name,
         }
     }
 }
 
-impl ObjectId {
-    pub(crate) fn validate(&self) -> Result<()> {
-        if !is_name(&self.bucket) {
-            return Err(Error::InvalidKey("bucket"));
-        }
+/// `<prefix>/moxyd_data/<bucket>/<tenant>/<media>/<aa>/<bb>/<cc>/<dd>/<uuid7>/`
+pub fn uuid_dir(object: &ObjectId, prefix: &str) -> String {
+    let tenant = object.tenant.as_ref().map_or(DEFAULT_TENANT, |t| &t.name);
+    let media = match object.media {
+        MediaType::Files => FILES_DIR,
+        MediaType::Images => IMAGES_DIR,
+    };
+    let [a, b, c, d, ..] = object.id.as_bytes();
 
-        if let Some(tenant) = &self.tenant {
-            if !is_name(&tenant.name) {
-                return Err(Error::InvalidKey("tenant name"));
-            }
-            if tenant.value.as_deref().is_some_and(|v| !is_value(v)) {
-                return Err(Error::InvalidKey("tenant value"));
-            }
-        }
+    join_dir([
+        prefix,
+        DATA_DIR,
+        &object.bucket,
+        tenant,
+        media,
+        &format!("{a:02x}"),
+        &format!("{b:02x}"),
+        &format!("{c:02x}"),
+        &format!("{d:02x}"),
+        &object.id.hyphenated().to_string(),
+    ])
+}
 
-        if self.id.get_version_num() != 7 || self.id.get_variant() != Variant::RFC4122 {
-            return Err(Error::InvalidKey("id is not a UUIDv7"));
-        }
+/// Folder with all parts of the object: `<uuid dir>/<value>/`
+pub fn object_dir(object: &ObjectId, prefix: &str) -> String {
+    let value = object.tenant.as_ref().and_then(|t| t.value.as_deref());
 
-        Ok(())
-    }
-
-    /// `<prefix>/moxyd_data/<bucket>/<tenant>/<media>/<aa>/<bb>/<cc>/<dd>/<uuid7>/`
-    pub(crate) fn uuid_dir(&self, prefix: &str) -> String {
-        let tenant = self.tenant.as_ref().map_or(DEFAULT_TENANT, |t| &t.name);
-        let [a, b, c, d, ..] = self.id.as_bytes();
-
-        join_dir([
-            prefix,
-            DATA_DIR,
-            &self.bucket,
-            tenant,
-            self.media.dir(),
-            &format!("{a:02x}"),
-            &format!("{b:02x}"),
-            &format!("{c:02x}"),
-            &format!("{d:02x}"),
-            &self.id.hyphenated().to_string(),
-        ])
-    }
-
-    /// Folder with all parts of the object: `<uuid dir>/<value>/`
-    pub(crate) fn dir(&self, prefix: &str) -> String {
-        let value = self.tenant.as_ref().and_then(|t| t.value.as_deref());
-
-        join_dir([&self.uuid_dir(prefix), value.unwrap_or(NO_VALUE)])
-    }
+    join_dir([&uuid_dir(object, prefix), value.unwrap_or(NO_VALUE)])
 }
 
 impl ObjectKey {
     pub(crate) fn validate(&self) -> Result<()> {
-        self.object.validate()?;
+        self.object.validate().map_err(Error::invalid_object)?;
 
         match &self.part {
-            Part::Variant(name) if !is_variant(name) => Err(Error::InvalidKey("variant")),
+            Part::Variant(name) if !is_variant_file(name) => Err(Error::InvalidKey("variant")),
             _ => Ok(()),
         }
     }
 
     pub(crate) fn path(&self, prefix: &str) -> String {
-        join([&self.object.dir(prefix), self.part.file_name()])
+        join([&object_dir(&self.object, prefix), self.part.file_name()])
     }
-}
-
-/// `[a-z][a-z0-9_-]*`
-fn is_slug(s: &str) -> bool {
-    s.starts_with(|c: char| c.is_ascii_lowercase())
-        && s.bytes()
-            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
-}
-
-pub(crate) fn is_name(s: &str) -> bool {
-    s.len() <= MAX_NAME_LEN && is_slug(s)
-}
-
-fn is_value(s: &str) -> bool {
-    !matches!(s, "" | "." | ".." | NO_VALUE)
-        && s.len() <= MAX_VALUE_LEN
-        && s.bytes()
-            .all(|b| matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
-}
-
-/// `[a-z][a-z0-9_-]*\.[a-z0-9]+`
-fn is_variant(s: &str) -> bool {
-    s.len() <= MAX_VARIANT_LEN
-        && s.split_once('.').is_some_and(|(name, format)| {
-            is_slug(name)
-                && !format.is_empty()
-                && format
-                    .bytes()
-                    .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9'))
-        })
 }
 
 #[cfg(test)]
 mod tests {
+    use moxyd_types::Tenant;
+    use uuid::Uuid;
+
     use super::*;
 
     const ID: &str = "01a2a995-da60-7abc-8def-0123456789ab";
@@ -224,74 +142,6 @@ mod tests {
             key.path("prod/"),
             "prod/moxyd_data/my-bucket/users/_images/01/a2/a9/95/01a2a995-da60-7abc-8def-0123456789ab/123/_orig"
         );
-    }
-
-    #[test]
-    fn names() {
-        for ok in ["a", "my-bucket", "a_1", "files", &"a".repeat(64)] {
-            assert!(is_name(ok), "{ok}");
-        }
-        for bad in [
-            "",
-            "_default",
-            "1a",
-            "-a",
-            "A",
-            "aB",
-            "a.b",
-            "a/b",
-            "a\n",
-            "é",
-            &"a".repeat(65),
-        ] {
-            assert!(!is_name(bad), "{bad:?}");
-        }
-    }
-
-    #[test]
-    fn values() {
-        for ok in ["1", "a.b", "...", "__", "-", "A_z-9.", &"a".repeat(128)] {
-            assert!(is_value(ok), "{ok}");
-        }
-        for bad in [
-            "",
-            ".",
-            "..",
-            "_",
-            "a/b",
-            "a b",
-            "a\n",
-            "é",
-            "a\0",
-            &"a".repeat(129),
-        ] {
-            assert!(!is_value(bad), "{bad:?}");
-        }
-    }
-
-    #[test]
-    fn variants() {
-        let longest = format!("{}.webp", "a".repeat(195));
-        for ok in ["small_1f9c03ab.webp", "a.b", "a-b.1", &longest] {
-            assert!(is_variant(ok), "{ok}");
-        }
-        for bad in [
-            "",
-            "small",
-            "small.",
-            ".webp",
-            "_orig",
-            "_orig.webp",
-            "a.b.c",
-            "a/b.webp",
-            "A.webp",
-            "a.WEBP",
-            "../a.webp",
-            "a.webp\n",
-            &format!("a{longest}"),
-        ] {
-            assert!(!is_variant(bad), "{bad:?}");
-        }
     }
 
     #[test]

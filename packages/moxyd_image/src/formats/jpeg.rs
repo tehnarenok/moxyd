@@ -90,6 +90,15 @@ impl Encoder for Jpeg {
         memory(shape.pixels(), bytes)
     }
 
+    /// Measured plus 10%, see `benches/constants.rs`.
+    fn result(&self, shape: Shape, quality: Option<u8>) -> u64 {
+        let bytes = match quality.unwrap_or(DEFAULT_QUALITY) {
+            ..=90 => 0.55,
+            _ => 1.5,
+        };
+        memory(shape.pixels(), bytes)
+    }
+
     fn encode(&self, image: &Image, quality: Option<u8>) -> Result<Vec<u8>> {
         let quality = quality.unwrap_or(DEFAULT_QUALITY);
         let (width, height) = image.shape().size();

@@ -1305,6 +1305,19 @@ dependencies = [
 [[package]]
 name = "moxyd_auth"
 version = "0.1.0"
+dependencies = [
+ "base64",
+ "getrandom 0.4.4",
+ "hmac",
+ "moxyd_types",
+ "rand",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "uuid",
+ "zeroize",
+]
 
 [[package]]
 name = "moxyd_core"
@@ -1349,6 +1362,7 @@ dependencies = [
  "futures",
  "getrandom 0.4.4",
  "hkdf",
+ "moxyd_types",
  "opendal",
  "rand",
  "serde",
@@ -1359,6 +1373,13 @@ dependencies = [
  "tokio",
  "uuid",
  "zeroize",
+]
+
+[[package]]
+name = "moxyd_types"
+version = "0.1.0"
+dependencies = [
+ "uuid",
 ]
 
 [[package]]

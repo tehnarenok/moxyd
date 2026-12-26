@@ -16,5 +16,6 @@ pub use config::{
     StorageConfig,
 };
 pub use error::{BoxError, Error, Result};
+pub use moxyd_types::{MediaType, ObjectId, Tenant};
 pub use storage::{ReadObject, Storage};
-pub use tree::{MediaType, ObjectId, ObjectKey, Part, Tenant};
+pub use tree::{ObjectKey, Part};

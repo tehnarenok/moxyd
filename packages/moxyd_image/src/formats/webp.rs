@@ -152,6 +152,15 @@ impl Encoder for Webp {
         memory(shape.pixels(), bytes)
     }
 
+    /// Measured plus 10%, see `benches/constants.rs`.
+    fn result(&self, shape: Shape, quality: Option<u8>) -> u64 {
+        let bytes = match quality.unwrap_or(DEFAULT_QUALITY) {
+            ..=90 => 0.4,
+            _ => 0.75,
+        };
+        memory(shape.pixels(), bytes)
+    }
+
     fn encode(&self, image: &Image, quality: Option<u8>) -> Result<Vec<u8>> {
         let (width, height) = image.shape().size();
         // One thread is also the default, but `max_jobs` depends on it.

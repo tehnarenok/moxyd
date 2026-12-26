@@ -1,3 +1,4 @@
+use moxyd_types::InvalidField;
 use opendal::ErrorKind;
 
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -45,6 +46,15 @@ pub enum Error {
 }
 
 impl Error {
+    pub(crate) fn invalid_object(field: InvalidField) -> Self {
+        Self::InvalidKey(match field {
+            InvalidField::Bucket => "bucket",
+            InvalidField::TenantName => "tenant name",
+            InvalidField::TenantValue => "tenant value",
+            InvalidField::Id => "id is not a UUIDv7",
+        })
+    }
+
     pub(crate) fn backend(err: opendal::Error) -> Self {
         match err.kind() {
             ErrorKind::NotFound => Self::NotFound,

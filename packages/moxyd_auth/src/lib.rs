@@ -1,14 +1,30 @@
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
-}
+//! Tokens and signed URLs of moxyd: backends issue them, the proxy verifies
+//! them. No I/O, and the current time is always an argument.
+//!
+//! - [`Signer`] issues tokens and signs URLs.
+//! - [`Urls`] checks and builds object URLs, without a secret.
+//! - [`Verifier`] verifies tokens and signed URLs, and applies the rules of the
+//!   issuer.
+//!
+//! Backends should use `moxyd_sdk`, which hides all of this. See `SPEC.md`.
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+mod access;
+mod config;
+mod error;
+mod keys;
+mod signer;
+mod token;
+mod url;
+mod verifier;
 
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
-    }
-}
+pub use access::{Deletion, Grant, Param, Scope, Target, TargetTenant, Upload};
+#[cfg(feature = "serde")]
+pub use config::Issuers;
+pub use config::{Issuer, IssuerKey, MaxLifetime, Op, Rule, RuleTenant};
+pub use error::{Error, Result};
+pub use keys::{DerivedKey, Purpose, Secret, UnixDay};
+pub use moxyd_types::{MediaType, ObjectId, Tenant};
+pub use signer::Signer;
+pub use url::{Expected, ObjectPath, ObjectUrl, UrlName, Urls};
+pub use uuid::Uuid;
+pub use verifier::{DeleteAccess, ReadAccess, UrlAccess, Verifier, WriteAccess};

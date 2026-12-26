@@ -11,12 +11,14 @@ Callers describe **what** they want with an `ObjectKey`. Paths, file names, encr
 | Building and validating paths | HTTP, tokens, access rules |
 | Streaming write and read, byte ranges | Generating UUIDs (the proxy does it) |
 | Encryption and key selection | Content of `Meta`, type detection, hashing, size limits |
-| Deleting an object | Public listing, index, TTL and `gc` (later) |
+| Deleting an object | Public listing, TTL and `gc` (later) |
 | S3 and filesystem backends | Image processing, variant fingerprints |
 
 The layout and the encrypted file format are defined in the root [`SPEC.md`](../../SPEC.md), sections 3 and 8.
 
 ## 1. Input types
+
+`ObjectId`, `Tenant` and `MediaType` come from `moxyd_types`, together with the rules for names, values, variants and ids. `moxyd_auth` uses the same ones, so a URL and a path are always valid for both. The types are re-exported here.
 
 ```rust
 /// One upload.

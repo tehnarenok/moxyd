@@ -82,6 +82,11 @@ impl Encoder for Png {
         memory(shape.pixels(), ENCODE)
     }
 
+    /// At most the pixels, only noise comes close to that.
+    fn result(&self, shape: Shape, _quality: Option<u8>) -> u64 {
+        shape.bytes()
+    }
+
     fn encode(&self, image: &Image, _quality: Option<u8>) -> Result<Vec<u8>> {
         let (width, height) = image.shape().size();
         let color = match image.shape().alpha {

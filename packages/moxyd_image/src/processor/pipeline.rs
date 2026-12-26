@@ -17,6 +17,8 @@ const PIPELINE_VERSION: u32 = 1;
 
 /// Added to every estimate, for buffers that do not depend on the size.
 pub const FIXED_MEMORY: u64 = 2 << 20;
+/// Added to every result: file headers, and rounding up to whole permits.
+const RESULT_OVERHEAD: u64 = 2 << 10;
 
 /// Built from an `Output` alone, without the source.
 pub struct Pipeline {
@@ -108,11 +110,14 @@ impl Pipeline {
         self.shared.iter().map(Box::as_ref).chain(flatten)
     }
 
+    fn output(&self, source: Shape) -> Shape {
+        self.transforms()
+            .fold(source, |shape, transform| transform.output(shape))
+    }
+
     /// Size of the result.
     pub fn plan(&self, source: Shape) -> Result<(u32, u32)> {
-        let shape = self
-            .transforms()
-            .fold(source, |shape, transform| transform.output(shape));
+        let shape = self.output(source);
 
         let limit = self.encoder.max_side();
         if shape.width.max(shape.height) > limit {
@@ -124,6 +129,11 @@ impl Pipeline {
             )));
         }
         Ok(shape.size())
+    }
+
+    /// Estimated size of the encoded result.
+    pub fn result(&self, source: Shape) -> u64 {
+        self.encoder.result(self.output(source), self.quality) + RESULT_OVERHEAD
     }
 
     /// Peak memory without the source itself.
@@ -195,13 +205,23 @@ pub fn estimate(header: &Header, pipelines: &[Pipeline]) -> u64 {
 }
 
 /// Peak memory from now on, when the source is decoded and holds `held` bytes.
-pub fn estimate_decoded(held: u64, source: Shape, pipelines: &[Pipeline]) -> u64 {
+pub fn estimate_decoded<'a>(
+    held: u64,
+    source: Shape,
+    pipelines: impl IntoIterator<Item = &'a Pipeline> + Clone,
+) -> u64 {
     let largest = pipelines
-        .iter()
+        .clone()
+        .into_iter()
         .map(|pipeline| pipeline.memory(source))
         .max()
         .unwrap_or(0);
-    held + largest + FIXED_MEMORY
+    // They stay in memory until the caller drops them.
+    let results: u64 = pipelines
+        .into_iter()
+        .map(|pipeline| pipeline.result(source))
+        .sum();
+    held + largest + results + FIXED_MEMORY
 }
 
 /// Size of the result, or `TooLarge` if the format cannot hold it. Decodes

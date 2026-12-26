@@ -111,6 +111,19 @@ async fn process(
         .await
 }
 
+/// Remembers what a job needs after decoding.
+struct Needed(u64);
+
+impl Budget for Needed {
+    fn shrink_memory(&mut self, needed: u64) {
+        self.0 = needed;
+    }
+
+    fn attach(&mut self, bytes: Vec<u8>, _rest: u64) -> Result<Bytes> {
+        Ok(bytes.into())
+    }
+}
+
 fn free(processor: &ImageProcessor) -> (usize, usize, usize) {
     let inner = &processor.inner;
     (
@@ -286,7 +299,7 @@ async fn one_failed_output_does_not_stop_the_others() {
         pipelines,
         results,
     };
-    work.run(oneshot::channel().0, |_| ());
+    work.run(oneshot::channel().0, &mut Needed(0));
 
     let mut indices = Vec::new();
     let mut errors = 0;
@@ -413,6 +426,7 @@ fn opaque_images_need_less_after_decoding() {
         }
     }
 
+    const PIXELS: u64 = 400 * 300;
     let needed = |decoder: &'static dyn Decoder| {
         // The receiver has to stay, otherwise the job counts as dropped.
         let (results, _images) = mpsc::unbounded_channel();
@@ -422,12 +436,11 @@ fn opaque_images_need_less_after_decoding() {
             pipelines: vec![Pipeline::new(&output(OutputFormat::Webp, None)).unwrap()],
             results,
         };
-        let mut needed = 0;
-        work.run(oneshot::channel().0, |memory| needed = memory);
-        needed - FIXED_MEMORY
+        let mut needed = Needed(0);
+        work.run(oneshot::channel().0, &mut needed);
+        needed.0 - FIXED_MEMORY - PIXELS * 2 / 5 - (2 << 10)
     };
 
-    const PIXELS: u64 = 400 * 300;
     // The buffer of the source keeps its 4 bytes per pixel.
     assert_eq!(needed(&Rgba(255)), PIXELS * (4 + 11));
     assert_eq!(needed(&Rgba(254)), PIXELS * (4 + 63));
@@ -465,4 +478,89 @@ async fn one_job_cannot_take_all_the_memory() {
     drop(release);
     assert_eq!(running.await.unwrap().images.count().await, 1);
     wait_until_free(&processor, before);
+}
+
+/// The reader is a slow storage: results wait long after the job has ended.
+#[tokio::test]
+async fn results_hold_their_memory_until_they_are_dropped() {
+    let processor = processor(1, 64 << 20, 4);
+    let before = free(&processor);
+    let outputs = [OutputFormat::Png, OutputFormat::Jpeg].map(|format| output(format, None));
+
+    let processed = process(&processor, fake(|| ()), &outputs).await.unwrap();
+    let images: Vec<_> = processed.images.map(Result::unwrap).collect().await;
+    let units = |image: &ProcessedImage| image.size.div_ceil(MEMORY_UNIT) as usize;
+    let sizes: Vec<_> = images.iter().map(units).collect();
+    // The thread and the place in the queue are free, the memory is not.
+    let held = sizes.iter().sum::<usize>();
+    wait_until_free(&processor, (before.0, before.1 - held, before.2));
+
+    let mut bodies = Vec::new();
+    for mut image in images {
+        bodies.push(image.body.next().await.unwrap().unwrap());
+    }
+    // One copy goes to the storage and one to the client.
+    let copy = bodies[1].slice(1..2);
+    drop(bodies);
+    assert_eq!(free(&processor).1, before.1 - sizes[1]);
+    drop(copy);
+    assert_eq!(free(&processor), before);
+}
+
+/// A storage that does not keep up stops new jobs instead of filling the memory.
+#[tokio::test(start_paused = true)]
+async fn a_slow_reader_stops_new_jobs() {
+    let processor = processor(1, 2 * (FIXED_MEMORY + (1 << 20)), 8);
+    let before = free(&processor);
+    let outputs = [output(OutputFormat::Png, None)];
+    let mut unread = Vec::new();
+
+    let err = loop {
+        match process(&processor, fake(|| ()), &outputs).await {
+            // What was let in is also finished.
+            Ok(processed) => unread.push(
+                processed
+                    .images
+                    .map(Result::unwrap)
+                    .collect::<Vec<_>>()
+                    .await,
+            ),
+            Err(err) => break err,
+        }
+        assert!(unread.len() < 10_000, "nothing limits unread results");
+        // Its thread needs a moment, and the paused clock would not wait for it.
+        while free(&processor).2 == 0 {
+            thread::yield_now();
+        }
+    };
+    assert!(matches!(err, Error::Busy), "{err:?}");
+
+    drop(unread);
+    wait_until_free(&processor, before);
+    process(&processor, fake(|| ()), &outputs).await.unwrap();
+}
+
+/// Results of noise are larger than the estimate, which is made for photos.
+#[tokio::test]
+async fn a_result_above_the_estimate_takes_free_memory_or_fails() {
+    let processor = processor(1, 64 << 20, 4);
+    let total = free(&processor).1;
+    let admit = |memory: u64| {
+        let queue = processor.inner.queue.clone().try_acquire_owned().unwrap();
+        processor.inner.admit(queue, memory)
+    };
+
+    let mut permits = admit(4 << 20).await.unwrap();
+    let large = permits.attach(vec![0; 10 << 20], 3 << 20).unwrap();
+    // Exactly the result and the rest, nothing twice.
+    assert_eq!(free(&processor).1, total - (13 << 10));
+
+    let err = permits.attach(vec![0; 60 << 20], 3 << 20).unwrap_err();
+    assert!(matches!(err, Error::Busy));
+    assert_eq!(free(&processor).1, total - (13 << 10));
+
+    drop(permits);
+    assert_eq!(free(&processor).1, total - (10 << 10));
+    drop(large);
+    assert_eq!(free(&processor).1, total);
 }

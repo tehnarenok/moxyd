@@ -6,17 +6,10 @@ pub const DATA_DIR: &str = "moxyd_data";
 /// that the final rename stays on one volume.
 pub const TMP_DIR: &str = "moxyd_tmp";
 
-pub const DEFAULT_TENANT: &str = "_default";
 pub const NO_VALUE: &str = "_";
 pub const FILES_DIR: &str = "_files";
 pub const IMAGES_DIR: &str = "_images";
-pub const ORIG_FILE: &str = "_orig";
 pub const META_FILE: &str = "_meta";
-
-pub const MAX_NAME_LEN: usize = 64;
-pub const MAX_VALUE_LEN: usize = 128;
-/// Leaves room for the suffix of a temporary file within the usual 255 bytes.
-pub const MAX_VARIANT_LEN: usize = 200;
 
 /// S3 allows 10 000 parts, so one file can take up to about 78 GiB.
 pub const S3_PART_SIZE: usize = 8 * 1024 * 1024;

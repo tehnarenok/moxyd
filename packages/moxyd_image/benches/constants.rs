@@ -5,7 +5,8 @@
 //! ```
 //!
 //! A new constant is the highest value on real photos at 12 MP and above, plus
-//! 10%. `noise` only shows how much worse a hostile image can be.
+//! 10%. For results it is the highest at both sizes, because small pictures have
+//! more details per pixel. `noise` only shows how much worse a hostile image can be.
 
 mod support;
 
@@ -25,8 +26,8 @@ fn main() {
     let quick = !std::env::args().any(|arg| arg == "--bench");
 
     println!(
-        "{:<18} {:<18} {:>10}  {:>8}  {:>8}  {:>12}  {:>5}",
-        "codec", "image", "size", "constant", "measured", "bytes/px out", "PSNR"
+        "{:<18} {:<18} {:>10}  {:>8}  {:>8}  {:>12}  {:>6}  {:>5}",
+        "codec", "image", "size", "constant", "measured", "result const", "result", "PSNR"
     );
 
     let mut files: Vec<_> = [
@@ -93,7 +94,8 @@ fn encode(name: &str, image: &Image, format: OutputFormat, quality: Option<u8>) 
     let quality_name = quality.map(|quality| format!(" {quality}"));
     let codec = format!("{format:?} encode{}", quality_name.unwrap_or_default()).to_lowercase();
     let result = format!(
-        "{:>12.3}  {:>5.1}",
+        "{:>12.3}  {:>6.3}  {:>5.1}",
+        encoder.result(shape, quality) as f64 / shape.pixels() as f64,
         encoded.len() as f64 / shape.pixels() as f64,
         psnr(
             image,

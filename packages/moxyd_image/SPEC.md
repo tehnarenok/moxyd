@@ -218,7 +218,10 @@ queue -> read input -> probe, check limits -> memory -> image thread
 - `max_job_memory` limits how much one image can take, not how many large images arrive. Limits per user belong in front of moxyd.
 - Source files are not part of `max_memory`. Their worst case is `max_queue` × `max_size`, 320 MiB with the defaults and a 20 MiB `max_size`.
 - After decoding, a job returns the memory that it no longer needs, so that the next one can start earlier.
-- Permits move into the image thread with the job and are released when the work really ends. If the caller goes away, a waiting job is dropped, and a running one stops before its next output.
+- **A memory permit is never released before the memory that it stands for.** Every result keeps its own part of the permit until the last copy of its bytes is dropped. If the caller writes to a slow storage, new images wait and then fail with `Busy`, and the memory does not grow.
+- A result can be larger than its estimate, for example for noise. It then takes more memory if some is free, without waiting. If not, this output fails with `Busy`.
+- The caller therefore writes results with a timeout, drops them at once, and does not start another image while it holds unread results.
+- The other permits move into the image thread with the job and are released when the work really ends. If the caller goes away, a waiting job is dropped, and a running one stops before its next output.
 
 **Memory estimate**, known before decoding:
 
@@ -229,9 +232,11 @@ held = source pixels × C
 estimate = max of
     source pixels × D                      decoding
     held × 2                               only if rotated by 90 degrees
-    held + the largest output              transforming and encoding
+    held + the largest output + all results
+                                           transforming and encoding
 
 output = result pixels × (C + E), or × E if no step has to create a new image
+result = result pixels × R + 2 KiB
 
 plus 2 MiB for fixed buffers
 ```
@@ -255,14 +260,20 @@ plus 2 MiB for fixed buffers
 | WebP, quality above 90 | 26 |
 | WebP with transparency | 24, up to 4 megapixels 63 |
 
+| Result | R, bytes per pixel |
+|---|---|
+| JPEG | 0.55, above quality 90: 1.5 |
+| PNG | 3, with transparency 4 |
+| WebP | 0.4, above quality 90: 0.75 |
+
 These are the highest values measured on real photos plus 10%. Benchmarks repeat the measurement, and the memory test keeps the constants correct (section 9). D also takes into account sizes inside the file that differ from the size of the image, such as HEIC tiles, so a damaged file cannot make a decoder allocate much more than was estimated.
 
-**The estimate is not a hard limit.** WebP needs more memory the more detail an image has. The constants cover real photos, but pure noise needs 21 bytes per pixel at quality 75 and 28 at quality 90. A hostile image can use about twice its estimate, so leave free memory above `max_memory`.
+**The estimate is not a hard limit.** WebP needs more memory the more detail an image has. The constants cover real photos, but pure noise needs 21 bytes per pixel at quality 75 and 28 at quality 90. A hostile image can use about twice its estimate. Give the container about 2 × `max_memory` plus 0.5–1 GiB for source files and the server itself, 3 GiB with the defaults. A real limit needs separate processes, see [`PROCESSES_SPEC.md`](PROCESSES_SPEC.md).
 
 With the default `max_job_memory`:
 
 - a small variant of a 50-megapixel JPEG needs about 200 MB, or 300 MB if the photo is rotated;
-- a full-size WebP at quality 85 works up to about 33 megapixels, or 19 with transparency. A 24-megapixel iPhone photo needs about 390 MB, a 48-megapixel one about 780 MB and is rejected. Set `max_job_memory: 768MiB` for those.
+- a full-size WebP at quality 85 works up to about 32 megapixels, or 18 with transparency. A 24-megapixel iPhone photo needs about 400 MB, a 48-megapixel one about 800 MB and is rejected. Set `max_job_memory: 768MiB` for those.
 
 ### Threads
 
@@ -372,6 +383,8 @@ trait Encoder: Sync {
     fn supports_alpha(&self) -> bool;
     /// Working memory of `encode`, without the image itself.
     fn memory(&self, shape: Shape, quality: Option<u8>) -> u64;
+    /// Size of the result.
+    fn result(&self, shape: Shape, quality: Option<u8>) -> u64;
     fn encode(&self, image: &Image, quality: Option<u8>) -> Result<Vec<u8>>;
 }
 ```
@@ -496,5 +509,6 @@ Results worth keeping go to `BENCHMARKS.md`, with the date, machine and crate ve
 
 ## 10. Later
 
+- Every image in its own process, with a hard memory limit: [`PROCESSES_SPEC.md`](PROCESSES_SPEC.md).
 - **Watermarks**, step 7: image, position, opacity and size relative to the output. The caller passes the image as bytes, because this crate does not know about storage. Its content is part of the fingerprint.
 - AVIF output, animated images.

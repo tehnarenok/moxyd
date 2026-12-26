@@ -199,6 +199,20 @@ fn jobs(failures: &mut Vec<String>) {
             ],
             true,
         ),
+        // All results are kept until the end.
+        (
+            "detailed.jpg",
+            "ten large variants",
+            (81..=90)
+                .map(|quality| Output {
+                    transform: width(3000),
+                    format: OutputFormat::Jpeg,
+                    quality: Some(quality),
+                })
+                .collect(),
+            // The constant for results covers the most detailed photo.
+            false,
+        ),
     ] {
         let data = Bytes::from(file(file_name));
         let header = decoder(&data).unwrap().header(&data).unwrap();
