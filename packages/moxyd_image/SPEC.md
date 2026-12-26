@@ -1,0 +1,500 @@
+# moxyd_image specification
+
+Status: draft, 2026-12-25
+
+Turns one image into one or more new images. It reads the source from a stream and returns the results as streams.
+
+The entry point is `ImageProcessor`. It is created once at startup and owns the queue and the limits. Callers only hand it an image and a list of outputs; waiting for memory and CPU happens inside.
+
+| In scope | Out of scope |
+|---|---|
+| Detecting the format, reading the dimensions | Storage, paths, HTTP, `Accept` |
+| Decoding, resizing, cropping, encoding | Choosing formats for a source, `sync` / `lazy` modes |
+| Limits on memory and parallel jobs | Sharing one generation between requests |
+| Fingerprint of a transformation | File names of variants |
+
+The crate is pure Rust, with no C dependencies. Formats and codecs are listed in the root [`SPEC.md`](../../SPEC.md), section 5.
+
+## 1. Transformation
+
+```yaml
+card:
+  width: 800
+  aspect: "16:9"         # quoted: some YAML parsers read 16:9 as a number
+  fit: cover             # cover (default) | pad | inside
+  position: center       # which part to keep or where to place the image
+  background: "#ffffff"  # default
+  enlarge: false         # default
+  quality: { webp: 70 }  # overrides the bucket
+```
+
+### Size
+
+| Given | Box |
+|---|---|
+| `width` and `height` | Exactly this size |
+| One of them and `aspect` | The missing side is calculated from `aspect` |
+| One of them | No box. The other side follows the proportions of the source |
+| Neither | No box. The size does not change |
+
+`fit` says how the image is placed in the box:
+
+| `fit` | Result |
+|---|---|
+| `cover` | Fills the box, the excess is cropped |
+| `pad` | Fits into the box, the rest is filled with `background` |
+| `inside` | Fits into the box, the result may be smaller than the box |
+
+Examples for a 4000×3000 source:
+
+| Config | Result |
+|---|---|
+| `800×800, cover` | 800×800, cropped |
+| `800×800, pad` | 800×800, image 800×600 |
+| `800×800, inside` | 800×600 |
+| `width: 800` | 800×600 |
+| `height: 800` | 1067×800 |
+| `width: 800, aspect: 16:9` | 800×450, cropped |
+| `height: 800, aspect: 1:1` | 800×800, cropped |
+
+- Proportions are never distorted. Sides are rounded to the nearest pixel, at least 1.
+- `position` is `center`, `top`, `bottom`, `left`, `right`, `top_left`, `top_right`, `bottom_left` or `bottom_right`. It applies to `cover` and `pad`.
+
+### Small sources
+
+With `enlarge: false` the image is never scaled up:
+
+- `cover` returns the largest crop with the proportions of the box. A 300×300 source with `800×450` gives 300×169.
+- `pad` still returns the exact size, with wider margins.
+- `inside` and a single side return the source size.
+
+### Original size
+
+Without `width` and `height` the image keeps its size. It is still decoded and encoded again: the format can change, metadata is removed, orientation is applied, colours become sRGB, and later a watermark can be added.
+
+```yaml
+optimized:
+  quality: { webp: 85, jpeg: 88 }
+```
+
+- The usual use is a clean public version while `serve_orig` is off.
+- Encoding again loses a little quality, so set `quality` higher than for previews. If the source is already strongly compressed, the result can be larger than the source.
+- It needs more time and much more memory than previews, see section 4.
+
+### Background
+
+`background` is `#rrggbb` or `transparent`. It fills the margins of `pad`, and replaces transparency when the output is JPEG. PNG and WebP keep the transparency of the source. `transparent` becomes white in JPEG.
+
+### Quality
+
+Set per output format, from 1 to 100. PNG is lossless and has no quality. The first value found is used:
+
+1. the variant;
+2. the bucket, `images.quality`;
+3. the default: JPEG 80, WebP 75.
+
+The same number means different things in different formats, so there is no common setting.
+
+### Invalid settings
+
+These are config errors: `aspect` or `enlarge` without `width` and `height`; all of `width`, `height` and `aspect`; `fit` or `position` without a box; `position` with `inside`; a side of 0 or above 16383; quality for PNG.
+
+## 2. Processing order
+
+The order is fixed:
+
+1. detect the format and read the dimensions;
+2. check the limits;
+3. decode, first frame only;
+4. apply EXIF orientation;
+5. convert to 8-bit sRGB using the embedded profile;
+6. crop and resize (Lanczos3, with premultiplied alpha);
+7. *watermark, later;*
+8. add the margins of `pad`;
+9. replace transparency, if the output is JPEG;
+10. encode without metadata.
+
+After step 5, an alpha channel without a single transparent pixel is removed: many PNG files have one, and encoding it needs much more time and memory.
+
+Steps 1–5 run once per source. Outputs that differ only in format or quality also share steps 6–8.
+
+`width` and `height` refer to the image after step 4. A watermark is placed on the picture, not on the margins.
+
+## 3. API
+
+```rust
+/// Recognises the format by its first bytes. Never fails, never waits.
+pub fn detect(head: &[u8]) -> Option<SourceFormat>;
+
+/// Reads the header only. Dimensions are after EXIF orientation.
+pub fn probe(data: &[u8]) -> Result<ImageInfo>;
+
+/// Size of the result, or `TooLarge` if the format cannot hold it. No decoding.
+pub fn plan(source: &ImageInfo, output: &Output) -> Result<(u32, u32)>;
+
+/// Changes when the result may change. Used in variant file names.
+pub fn fingerprint(output: &Output) -> String;
+
+impl ImageProcessor {
+    pub fn new(limits: Limits) -> Result<Self>;
+
+    /// Queues the image and resolves once the source is checked and decoded.
+    pub async fn process<S>(&self, input: S, job: Job) -> Result<Processed>
+    where
+        S: Stream<Item = Result<Bytes, BoxError>> + Send;
+}
+
+pub struct Job {
+    pub outputs: Vec<Output>,
+    pub max_pixels: u64,          // limit of the bucket
+}
+
+pub struct Output {
+    pub transform: TransformConfig,
+    pub format: OutputFormat,     // Jpeg | Png | Webp
+    pub quality: Option<u8>,      // resolved by the caller, None for PNG
+}
+
+pub struct ImageInfo {
+    pub format: SourceFormat,     // Jpeg | Png | Gif | Webp | Heic
+    pub width: u32,
+    pub height: u32,
+}
+
+pub struct Processed {
+    pub source: ImageInfo,
+    /// Yields each result as soon as it is ready.
+    pub images: BoxStream<'static, Result<ProcessedImage>>,
+}
+
+pub struct ProcessedImage {
+    pub index: usize,             // position in `outputs`
+    pub width: u32,
+    pub height: u32,
+    pub size: u64,
+    pub body: BoxStream<'static, Result<Bytes>>,
+}
+```
+
+- `ImageProcessor` is cheap to clone, and all clones share one queue. Create it **once** per process, otherwise the limits do not hold.
+- `TransformConfig` holds the settings of section 1. It is deserialized from the config and validated. `mode` and `formats` of a variant belong to the proxy.
+- If one output fails, the others are still returned.
+- An empty `outputs` is an error. For dimensions alone, use `probe`.
+
+**Streams are only the interface.** Image formats cannot be resized piece by piece here, so the crate holds the whole source, the decoded pixels and the encoded results in memory. The limits below keep this under control.
+
+**Fingerprint.** The first 8 hex digits of SHA-256 over the pipeline version and all effective settings in a fixed order. The pipeline version is a constant, raised whenever a codec or the processing changes the output. Crates that affect the output are pinned to exact versions, so that an update is always a decision. A new optional setting must not change the fingerprint while it is unused.
+
+## 4. Limits
+
+```yaml
+image_processing:
+  max_jobs: 4            # images processed at once, default: CPU cores - 1, at least 1
+  max_memory: 1GiB       # estimated memory of these images
+  max_job_memory: 512MiB # estimated memory of one image, default: half of max_memory
+  max_queue: 16          # images admitted at once, running or waiting
+  queue_timeout: 30s
+```
+
+These are shared by the whole process. `max_size` and `max_pixels` are set per bucket: the caller enforces `max_size` before passing the data and passes `max_pixels` in `Job`.
+
+A job goes through three gates, always in this order:
+
+| Gate | Protects | When full |
+|---|---|---|
+| 1. Queue | Memory for source files that are waiting | `Busy` at once |
+| 2. Memory | Memory for decoded pixels | Waits |
+| 3. Jobs | CPU | Waits |
+
+```
+queue -> read input -> probe, check limits -> memory -> image thread
+```
+
+- The fixed order prevents deadlocks: a job that holds memory waits only for a job slot, and those are always released.
+- Reading the input takes at most `queue_timeout`, then the job fails with `Input`. A job holds its place in the queue while reading, so callers pass complete data, never the body of a client request.
+- Waiting for gates 2 and 3 takes at most `queue_timeout` in total, then the job fails with `Busy`.
+- The memory gate is fair. A large image is not overtaken forever by small ones.
+- An image whose estimate exceeds `max_job_memory` fails with `TooLarge` at once. Otherwise one large image could take all the memory, and because the gate is fair, everything behind it would wait too. With the default, at least two images fit.
+- `max_job_memory` limits how much one image can take, not how many large images arrive. Limits per user belong in front of moxyd.
+- Source files are not part of `max_memory`. Their worst case is `max_queue` × `max_size`, 320 MiB with the defaults and a 20 MiB `max_size`.
+- After decoding, a job returns the memory that it no longer needs, so that the next one can start earlier.
+- Permits move into the image thread with the job and are released when the work really ends. If the caller goes away, a waiting job is dropped, and a running one stops before its next output.
+
+**Memory estimate**, known before decoding:
+
+```
+C    = 3 bytes per pixel, or 4 if the source may be transparent
+held = source pixels × C
+
+estimate = max of
+    source pixels × D                      decoding
+    held × 2                               only if rotated by 90 degrees
+    held + the largest output              transforming and encoding
+
+output = result pixels × (C + E), or × E if no step has to create a new image
+
+plus 2 MiB for fixed buffers
+```
+
+| Decoder | D, bytes per pixel |
+|---|---|
+| JPEG | 4. Progressive files also keep all coefficients: 2.2 per sample, so 3.3 more for 4:2:0 |
+| HEIC | 7 |
+| PNG, 8-bit | 4, with transparency 5 |
+| PNG, 16-bit | 10, with transparency 12; gray 5.5 and 9 |
+| GIF | 4.4 |
+| WebP | 5.5, with transparency 11.6, lossless 7.7, animated 13.2 |
+
+| Encoder | E, bytes per pixel |
+|---|---|
+| JPEG | 1, above quality 90: 2.9 |
+| PNG | 10 |
+| WebP, quality up to 75 | 11 |
+| WebP, quality up to 85 | 13 |
+| WebP, quality up to 90 | 15 |
+| WebP, quality above 90 | 26 |
+| WebP with transparency | 24, up to 4 megapixels 63 |
+
+These are the highest values measured on real photos plus 10%. Benchmarks repeat the measurement, and the memory test keeps the constants correct (section 9). D also takes into account sizes inside the file that differ from the size of the image, such as HEIC tiles, so a damaged file cannot make a decoder allocate much more than was estimated.
+
+**The estimate is not a hard limit.** WebP needs more memory the more detail an image has. The constants cover real photos, but pure noise needs 21 bytes per pixel at quality 75 and 28 at quality 90. A hostile image can use about twice its estimate, so leave free memory above `max_memory`.
+
+With the default `max_job_memory`:
+
+- a small variant of a 50-megapixel JPEG needs about 200 MB, or 300 MB if the photo is rotated;
+- a full-size WebP at quality 85 works up to about 33 megapixels, or 19 with transparency. A 24-megapixel iPhone photo needs about 390 MB, a 48-megapixel one about 780 MB and is rejected. Set `max_job_memory: 768MiB` for those.
+
+### Threads
+
+Decoding, resizing and encoding never run on Tokio threads, neither on its workers nor in its blocking pool:
+
+- `ImageProcessor` owns `max_jobs` dedicated threads named `moxyd-image-N`. They take jobs from the queue, so they are gate 3.
+- They run with lowered priority (nice 10 on Linux, a lower QoS class on macOS), so that the web server gets the CPU first. If the priority cannot be set, a warning is logged and work continues.
+- Codecs must not start threads of their own, otherwise `max_jobs` means nothing. `zune-heic` and `oxideav-webp` are set to one thread; `rayon` features stay off.
+- The thread catches a codec panic and takes the next job.
+- Dropping the last `ImageProcessor` lets running jobs finish and stops the threads.
+
+The blocking pool is avoided because it has no priorities and is shared with filesystem calls.
+
+## 5. Safety
+
+- Decoders receive files from outside. Dimensions are checked against `max_pixels` before decoding, and decoders get their own allocation limits where they support them.
+- A panic in a codec fails only its own job and releases its permits. This needs `panic = "unwind"`; the crate does not compile with `panic = "abort"`.
+- An output side above the limit of the format (WebP 16383, JPEG and PNG 65535) is rejected with `TooLarge` before decoding. This can happen with a very long panorama.
+- A running codec cannot be stopped from outside. A file that is slow to decode holds its thread until it finishes.
+
+## 6. Errors
+
+| Error | Meaning | HTTP |
+|---|---|---|
+| `InvalidConfig` | Invalid transformation or limits | none, startup fails |
+| `UnsupportedFormat` | Not one of the supported formats | 415 |
+| `TooLarge` | Too many pixels, too much memory or a side above the limit | 413 |
+| `InvalidImage` | Damaged file, or the codec panicked | 422 |
+| `Busy` | Queue is full or waiting took too long | 503 |
+| `Input` | The caller's input stream failed | depends on the cause |
+| `Encode` | Encoding failed | 500 |
+
+## 7. Tests
+
+- **Sizes:** every row of the tables above, rounding, 1-pixel sides, sources smaller than the box in one or both directions, no size at all.
+- **Crop position:** a source with differently coloured corners, for every `position`.
+- **EXIF:** all 8 orientations give the same picture, also together with `cover` and `position`.
+- **Colour:** a Display P3 source gives the expected sRGB values. CMYK and grayscale JPEG, 16-bit PNG, palette PNG.
+- **Transparency:** kept in PNG and WebP, replaced in JPEG. No dark edges after resizing `transparent.png`.
+- **Damaged files:** truncated and random data for every format return errors, never a panic or a hang.
+- **Metadata:** no EXIF, GPS or ICC in any output.
+- **Memory:** see section 9.
+- **Limits:** with parallel jobs the limits hold; only the dedicated threads do image work; permits are released after success, error, panic and cancellation; `Busy` for a full queue and for the timeout.
+- **Fingerprint:** fixed expected values. Any changed setting changes it.
+- **Real photos:** everything in `testdata/` (section 9) goes through every output format.
+
+## 8. Structure
+
+```
+src/
+  lib.rs
+  config/            Limits, TransformConfig and their validation
+  error/
+  image/             Image, Shape: 8-bit RGB or RGBA pixels, used by everything below
+  math/              rounding and sample ranges
+  processor/
+    mod.rs           ImageProcessor: queue, memory gate, result streams
+    worker.rs        threads, priority, panics
+    pipeline.rs      Output -> list of transforms, plan, fingerprint
+  formats/
+    mod.rs           Decoder and Encoder traits, list of formats, detect
+    common.rs        shared by the formats of the `image` crate
+    jpeg.rs  png.rs  gif.rs  webp.rs  heic.rs
+  transform/
+    mod.rs           Transform trait
+    orient.rs  srgb.rs  resize.rs  pad.rs  flatten.rs
+    watermark.rs     later
+benches/
+  speed.rs           time
+  constants.rs       memory constants, size and quality of the output
+tests/
+  memory.rs          real peak against the estimate
+  suite.rs           everything through the public API
+testdata/            real photos
+```
+
+`processor` knows only the traits. `formats` and `transform` do not know about each other. The traits are internal and not part of the API.
+
+### Formats
+
+A format implements one trait or both: GIF and HEIC have only a decoder.
+
+```rust
+trait Decoder: Sync {
+    fn format(&self) -> SourceFormat;
+    fn matches(&self, head: &[u8]) -> bool;
+    /// Does not decode pixels.
+    fn header(&self, data: &[u8]) -> Result<Header>;
+    fn decode(&self, data: &[u8]) -> Result<Decoded>;
+}
+
+struct Header {
+    shape: Shape,                 // size and transparency
+    orientation: Orientation,
+    memory: u64,                  // peak of `decode`, including the result
+}
+
+struct Decoded {
+    image: Image,
+    orientation: Orientation,     // what is still to be applied
+    profile: Option<Vec<u8>>,     // ICC
+}
+
+trait Encoder: Sync {
+    fn format(&self) -> OutputFormat;
+    fn max_side(&self) -> u32;
+    fn supports_alpha(&self) -> bool;
+    /// Working memory of `encode`, without the image itself.
+    fn memory(&self, shape: Shape, quality: Option<u8>) -> u64;
+    fn encode(&self, image: &Image, quality: Option<u8>) -> Result<Vec<u8>>;
+}
+```
+
+- Decoders return 8-bit RGB or RGBA. Grayscale, CMYK, palettes and 16 bits are converted inside the decoder.
+- `zune-heic` already applies the rotation stored in HEIC, so its orientation is always normal. EXIF orientation of HEIC is ignored, otherwise the image would be rotated twice.
+- The codec crates are used only inside their own file. Replacing one does not touch anything else.
+
+### Transforms
+
+Every change of pixels is a `Transform`, from EXIF rotation to the future watermark.
+
+```rust
+trait Transform: Send + Sync {
+    /// Size and transparency of the result. Default: unchanged.
+    fn output(&self, input: Shape) -> Shape { input }
+
+    /// Returns the image as is if there is nothing to do.
+    fn apply<'a>(&self, image: Cow<'a, Image>) -> Result<Cow<'a, Image>>;
+
+    /// Adds the settings that affect the result.
+    fn fingerprint(&self, out: &mut Fingerprint);
+}
+```
+
+| Transform | Added when | Runs |
+|---|---|---|
+| `Orient` | always | once per source |
+| `ToSrgb` | always | once per source |
+| `Resize` | `width` or `height` is set | per output |
+| `Watermark` | configured, later | per output |
+| `Pad` | `fit: pad` | per output |
+| `Flatten` | the encoder has no transparency | per output |
+
+- **`Cow` avoids copies.** The decoded source is shared by all outputs and never changed. A transform that creates a new image returns it; one that edits pixels copies the source only if nobody has done so before. A full-size output without a watermark uses the source directly.
+- A pipeline is built from `Output` alone. It does not depend on the source, so `plan` and `fingerprint` need no pixels: `plan` chains `output`, `fingerprint` chains `fingerprint`.
+- Each transform starts its fingerprint with its own fixed tag. A transform that is not in the pipeline adds nothing, so new transforms do not change existing fingerprints.
+- `Orient` and `ToSrgb` depend on the file, not on settings, and add nothing.
+- The worker checks for cancellation between transforms.
+
+**Adding a watermark** takes one file in `transform/`, a field in `TransformConfig` and a line in `pipeline.rs`. **Adding a format** takes one file in `formats/` and a line in the list.
+
+## 9. Benchmarks
+
+Two benchmarks and one test share the same images.
+
+| What | Run by | Answers | Can fail |
+|---|---|---|---|
+| `speed` | hand | How long does each step take? | no |
+| `constants` | hand, when a codec changes | What should D and E be? | no |
+| `tests/memory.rs` | CI, and by hand with `internals` | Are D and E still correct? | **yes** |
+
+Speed is not checked in CI: shared machines give unstable numbers.
+
+### Images
+
+Real photos are in the repository, in `testdata/`. Results on synthetic or enlarged images can mislead.
+
+| File | Why |
+|---|---|
+| `detailed.jpg`, 12 MP | Leaves, grass or a city: many small details. Sets the constants |
+| `smooth.jpg`, 12 MP | Sky, portrait or night: few details |
+| `iphone.heic`, 24 MP | iPhone original: tiles, Display P3, taken in portrait. Needs the most memory |
+| `rotated.jpg`, small | EXIF orientation 6. Made-up GPS, and marks `MOXYD-TEST-…` in EXIF, XMP and the comment, for the metadata tests |
+| `screenshot.png` | Text, flat areas and a soft transparent shadow |
+| `transparent.png`, small | Drawn for this project: a bright shape with soft edges. Fully transparent pixels are black, so a wrong resize shows dark edges |
+
+- About 15 MB in total. Git keeps every version forever, so files are added once and not replaced.
+- Only own photos, without recognisable people, documents or private places. They are under Apache-2.0 like the rest of the project, stated in `testdata/README.md`.
+- `testdata/` is excluded from the published crate.
+- Smaller sizes are made by scaling down the large photos. Nothing is scaled up.
+- `noise`, the worst case, is generated and is the same on every run.
+- More photos, for example 48 MP or private ones, can be placed in the folder `MOXYD_BENCH_IMAGES`. They are never committed.
+
+### `speed`
+
+Uses `divan`. Reports time and megapixels per second for:
+
+- decoding, for every input format;
+- every transform: `Orient` by 90 degrees, `ToSrgb`, `Resize` 12 MP → 1600 and → 512, `Pad`, `Flatten`;
+- encoding, for every output format and size;
+- whole jobs through `ImageProcessor`: one preview, a set of four variants, full-size `optimized`;
+- the same jobs in parallel, with `max_jobs` of 1, 2 and all cores.
+
+### `constants`
+
+Uses a counting allocator, one operation at a time, and prints one row per codec, image and size:
+
+```
+codec         image     size       constant  measured  bytes/px out  PSNR
+webp encode   detailed  3000x4000  11.0      …         …             …
+webp encode   noise     3000x4000  11.0      …         …             …
+jpeg decode   detailed  3000x4000  4.0       …
+```
+
+- Encoders run at quality 75, 85, 90 and 100.
+- A new constant is the highest value measured on real photos at 12 MP and above, plus 10%.
+- `noise` does not set the constant. It gives the worst-case factor quoted in section 4.
+- Output size and PSNR show whether another encoder is really better, not only faster.
+
+The allocator sees only Rust memory. If a C library is ever used, its memory has to be measured differently.
+
+### Memory test
+
+`tests/memory.rs` is a separate binary with one test, so that nothing else allocates at the same time. For every codec and for whole jobs, on the photos from `testdata/` at 1600×1200 and 12 MP:
+
+- the real peak must not exceed the estimate;
+- the estimate must not exceed 1.5 times the real peak, otherwise the limit wastes memory.
+
+For `noise` the peak must stay within 4 times the estimate.
+
+### Access to internals
+
+`Decoder`, `Encoder` and `Transform` are private, but benchmarks and `tests/` see only the public API. A feature `internals`, off by default, exposes them in a `#[doc(hidden)]` module. The benchmarks and the memory test require this feature:
+
+```
+cargo test  -p moxyd_image --features internals
+cargo bench -p moxyd_image --features internals
+```
+
+Results worth keeping go to `BENCHMARKS.md`, with the date, machine and crate versions.
+
+## 10. Later
+
+- **Watermarks**, step 7: image, position, opacity and size relative to the output. The caller passes the image as bytes, because this crate does not know about storage. Its content is part of the fingerprint.
+- AVIF output, animated images.

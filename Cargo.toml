@@ -1,3 +1,23 @@
 [workspace]
 resolver = "3"
-members = ["packages/moxyd_core", "packages/moxyd_proxy", "packages/moxyd_storage"]
+members = ["packages/moxyd_auth","packages/moxyd_core", "packages/moxyd_image", "packages/moxyd_proxy", "packages/moxyd_storage"]
+
+[workspace.package]
+license = "Apache-2.0"
+
+# Without optimization, the image tests take minutes.
+[profile.dev.package]
+fast_image_resize.opt-level = 3
+fdeflate.opt-level = 3
+gif.opt-level = 3
+image.opt-level = 3
+image-webp.opt-level = 3
+miniz_oxide.opt-level = 3
+moxcms.opt-level = 3
+moxyd_image.opt-level = 2
+oxideav-vp8.opt-level = 3
+oxideav-webp.opt-level = 3
+png.opt-level = 3
+simd-adler32.opt-level = 3
+zune-heic.opt-level = 3
+zune-jpeg.opt-level = 3

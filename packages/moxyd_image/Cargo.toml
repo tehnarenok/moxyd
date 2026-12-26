@@ -1,0 +1,57 @@
+[package]
+name = "moxyd_image"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+exclude = ["testdata/"]
+
+[features]
+# Exposes codecs and transforms to the benchmarks and the memory test.
+internals = []
+
+[dependencies]
+bytes = "1.12.2"
+futures = "0.3.34"
+serde = { version = "1.0.229", features = ["derive"] }
+sha2 = "0.11.3"
+thiserror = "2.0.24"
+tokio = { version = "1.55.0", features = ["sync", "time"] }
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
+zune-core = "0.5.6"
+
+# These affect the output, so they are pinned. When a version changes, check
+# whether the output changed, and raise `PIPELINE_VERSION` if it did.
+fast_image_resize = "=6.2.0"
+image = { version = "=0.25.10", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
+# The version that `image` uses.
+moxcms = "=0.8.2"
+oxideav-webp = { version = "=0.4.0", default-features = false }
+# Without `std` it cannot start threads. With it, a HEIC that is not made of
+# tiles is decoded on every core, whatever `set_num_threads` says.
+zune-heic = { version = "=0.5.3", default-features = false }
+# Not used directly, only pinned: the codecs behind `image` and `oxideav-webp`.
+image-webp = { version = "=0.2.5", default-features = false }
+oxideav-vp8 = { version = "=0.2.11", default-features = false }
+zune-jpeg = { version = "=0.5.19", default-features = false }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+libc = "0.2.191"
+
+[dev-dependencies]
+divan = "0.1.21"
+serde_json = "1.0.157"
+tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread", "test-util"] }
+
+[[test]]
+name = "memory"
+required-features = ["internals"]
+
+[[bench]]
+name = "speed"
+harness = false
+required-features = ["internals"]
+
+[[bench]]
+name = "constants"
+harness = false
+required-features = ["internals"]

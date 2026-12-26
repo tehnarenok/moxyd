@@ -64,10 +64,18 @@ issuers:
         any_param: false         # may it issue grants for all users at once
         ops: [read, write, delete]
 
+image_processing:                # shared by all buckets
+  max_jobs: 4                    # default: CPU cores - 1, at least 1
+  max_memory: 1GiB
+  max_job_memory: 512MiB         # default: half of max_memory
+  max_queue: 16
+  queue_timeout: 30s
+
 buckets:
   my-bucket:
     storage: my-storage
     access: private              # private (default) | public
+    cdn: none                    # none (default) | revalidate, see section 4
     ttl: never                   # duration | never (default)
     require_tenant: false        # true: reject uploads without a tenant
     encryption: true             # false by default
@@ -83,14 +91,20 @@ buckets:
       max_size: 20MiB
       max_pixels: 50000000
       serve_orig: false          # default; tenants can override
+      quality: { jpeg: 80, webp: 75 }   # defaults; variants can override
       variants:
         small:
           width: 128
           height: 128
-          fit: cover             # cover | contain
+          fit: cover             # cover | pad | inside
           mode: default_sync     # sync | default_sync | lazy
           formats:
             png: [webp, png]
+            "*": [webp, jpeg]
+        optimized:               # no size: same size, new format, no metadata
+          quality: { webp: 85, jpeg: 88 }
+          mode: lazy
+          formats:
             "*": [webp, jpeg]
 
     tenants:
@@ -128,12 +142,12 @@ buckets:
       enabled: true
       serve_orig: true           # otherwise original photos cannot be downloaded
       variants:
-        preview: { width: 512, height: 512, fit: contain, mode: lazy, formats: { "*": [jpeg] } }
+        preview: { width: 512, height: 512, fit: inside, mode: lazy, formats: { "*": [jpeg] } }
 ```
 
 **Rules**
 
-- `access` and `ttl` are inherited from the bucket when absent in a tenant. `never` is explicit; `null` is a config error.
+- `access`, `cdn` and `ttl` are inherited from the bucket when absent in a tenant. `never` is explicit; `null` is a config error.
 - Uploads without a tenant go to the built-in `_default` tenant, which uses the bucket settings. It cannot be declared in `tenants`; only issuer rules refer to it by name.
 - Bucket, tenant and variant names match `[a-z][a-z0-9_-]*`. A leading `_` is reserved for moxyd, so tenants may be called `files`, `images` or `default`. No other names are forbidden.
 - `pattern` is matched against the whole value. Regardless of it, values are limited to 128 bytes of `[A-Za-z0-9._-]` and cannot be `.`, `..` or `_`.
@@ -166,9 +180,11 @@ prod/moxyd_data/my-bucket/users/_images/01/a2/a9/95/01a2a995-da60-7…/123/_orig
 - Segments starting with `_` are set by moxyd, never by config: `_default` means no tenant, `_files` and `_images` are media types, and `_` alone means no parameter.
 - `aa/bb/cc/dd` are the first four bytes of the UUIDv7. They are a **time partition**, not a hash: one `dd` folder covers about 65.5 seconds.
 - `h1/h2` are the first two bytes of `SHA-256(param)` in hex. Index entries are empty objects.
-- `fingerprint` is a short hash of the variant settings, output format and pipeline version. Changing a variant produces new keys, so stale results are never served from storage.
+- `fingerprint` is a short hash of the variant settings, output format and pipeline version. Changing a variant produces new keys, so stale results are never served from storage. It never appears in URLs: clients use only variant names from the config, such as `small`.
 
-`_meta` is a versioned, immutable record: bucket, tenant, parameter, detected type, size, SHA-256 of the content, original filename and image dimensions. If its bucket, tenant or parameter does not match the URL, the proxy returns 404. It is written last, so **an object exists only if `_meta` exists**. It can be cached in memory.
+`_meta` is a versioned, immutable record: bucket, tenant, parameter, detected type, size, SHA-256 of the content, original filename and image dimensions. If its bucket, tenant or parameter does not match the URL, the proxy returns 404. It is written last, so **an object exists only if `_meta` exists**.
+
+**No caches.** moxyd keeps no files or metadata in memory or on disk. Put a CDN in front of it for repeated reads.
 
 ## 4. HTTP API
 
@@ -221,13 +237,38 @@ A client can report a wrong id to the backend. The backend should confirm it wit
 
 1. Parse the URL and check access.
 2. Compute expiry from the UUIDv7 and the TTL. Expired objects return 404 even if they are still stored.
-3. Load `_meta`, then the object. If a variant is missing, generate, store and return it.
+3. Answer `304` if `If-None-Match` matches, without a storage access.
+4. For a variant, read its file directly, without `_meta`: the path already holds the bucket, tenant and parameter, and the format gives the type. If the file is missing, load `_meta`, then generate, store and return it.
+5. For `_orig`, load `_meta` for the type and filename, in parallel with the file.
 
 ### Response headers
 
 - Format chosen by `Accept`: `Vary: Accept`, with a separate `ETag` per format.
-- `max-age` never exceeds the remaining TTL or the remaining lifetime of a signed URL. Private objects use `Cache-Control: private`. Variants are not `immutable`, because their settings can change.
+- `ETag` is built from the UUID and the file name, which includes the fingerprint for variants. It needs no storage access.
+- `Cache-Control` is set as below. `max-age` never exceeds the remaining TTL or the remaining lifetime of a signed URL. Variants are not `immutable`, because their settings can change. Errors are sent with `no-store`.
 - Always `X-Content-Type-Options: nosniff`. `files` are sent with `Content-Disposition: attachment`. Serve moxyd from a separate domain where possible.
+
+| Access | `Cache-Control` |
+|---|---|
+| Public | `public, max-age=…` |
+| Signed URL | `public, max-age=…` |
+| Token, `cdn: none` | `private, no-cache` |
+| Token, `cdn: revalidate` | `public, no-cache` |
+
+### Private objects behind a CDN
+
+**Experimental, not tested with a real CDN yet.** With `cdn: revalidate`, the CDN stores private objects but asks moxyd before every response. It forwards the client's token with `If-None-Match`; moxyd checks access and TTL and answers `304`, `401`, `403` or `404`. The file itself is sent only once. This saves traffic and S3 requests, but not the round trip to moxyd.
+
+- It is off by default because **a wrongly configured CDN serves private files to anyone**. Test it: a second request without a token must return 401.
+- A deleted object is still served to those with access until it is purged from the CDN, because `304` does not look at the storage.
+- The CDN must forward the token cookie and the `Authorization` header, but not make them a part of the cache key.
+- Use URLs with an explicit format, such as `small.webp`. Many CDNs ignore `Vary: Accept`.
+
+| CDN | Setup |
+|---|---|
+| Cloudflare | Origin Cache Control on (always on below Enterprise). A cache rule for URLs without a file extension, such as `_orig` |
+| CloudFront | Minimum TTL 0, otherwise `no-cache` is ignored. Maximum TTL above 0. Token forwarded with an origin request policy |
+| nginx | Does not store `no-cache` responses by default. Use `auth_request` to moxyd with its own cache |
 
 ### Errors
 
@@ -240,7 +281,7 @@ A client can report a wrong id to the backend. The backend should confirm it wit
 | 413 | Size or pixel limit exceeded |
 | 415 | Type not allowed |
 | 422 | Image cannot be decoded |
-| 503 | Image workers are saturated; sent with `Retry-After` |
+| 503 | Image queue is full or waiting took too long; sent with `Retry-After` |
 
 ## 5. Images
 
@@ -252,14 +293,16 @@ A client can report a wrong id to the backend. The backend should confirm it wit
 | `default_sync` | First format in the list |
 | `lazy` | Nothing |
 
-**Format selection.** `formats` maps the source format to an ordered list of outputs; `"*"` covers the rest. The first entry is preferred, the last is the fallback. The proxy returns the first format named **explicitly** in `Accept`. Wildcards such as `image/*` do not count, otherwise browsers would never receive WebP from a list containing JPEG. If nothing matches, it returns the fallback.
+**Format selection.** `formats` maps the source format to an ordered list of outputs; `"*"` covers the rest. The first entry is preferred, the last is the fallback. The proxy returns the first format named **explicitly** in `Accept`. Wildcards such as `image/*` do not count, otherwise browsers would never receive WebP from a list containing JPEG. If nothing matches, it returns the fallback. Formats that cannot hold the size of the image are skipped: WebP is limited to 16383 pixels per side.
+
+**Transformations** (size, `aspect`, `fit`, `position`, `background`, `enlarge`, `quality`) and the processing limits are defined in [`packages/moxyd_image/SPEC.md`](packages/moxyd_image/SPEC.md).
 
 **Processing**
 
 - EXIF orientation is applied and metadata is stripped from variants. `_orig` is stored untouched, including any GPS data, so enabling `serve_orig` exposes it.
-- Transparent images are flattened onto white for JPEG. Animated images use the first frame.
+- Transparent images are flattened onto `background` for JPEG, white by default. Animated images use the first frame.
 - Inputs: JPEG, PNG, GIF, WebP, HEIC. SVG is not supported.
-- Pixel limits are checked before decoding. A semaphore bounds CPU work, and concurrent requests for one variant share one generation per process. Replicas may duplicate work; the result is the same key.
+- Pixel limits are checked before decoding. One queue per process limits memory and parallel jobs. Concurrent requests for one variant share one generation per process. Replicas may duplicate work; the result is the same key.
 
 **Codecs.** v1 is pure Rust, with no C dependencies. Decoders and encoders sit behind traits.
 
@@ -267,11 +310,12 @@ A client can report a wrong id to the backend. The backend should confirm it wit
 |---|---|---|
 | JPEG, PNG | `image` | `image` |
 | GIF | `image`, first frame | no |
-| WebP | `image` | `webp-rust` (lossy) |
+| WebP | `image` | `oxideav-webp` (lossy, default effort, no default features) |
 | HEIC | `zune-heic` | no |
 
 - Colors are converted to sRGB using the embedded profile. iPhone photos are usually Display P3.
-- `webp-rust` and `zune-heic` are young. Before relying on them, test them on real photos, including iPhone originals and damaged files. A decoder panic must fail only that request.
+- **WebP encoder.** `oxideav-webp` matches libwebp in size and quality in our measurements and takes about 1.4 s for a 12-megapixel image on one thread, against 1.0 s for libwebp. Fallback if it causes trouble: `webp` (libwebp, needs a C compiler). Rejected: `webp-rust` (slow, returns errors for some ordinary images), `zenwebp` (AGPL or commercial), `heifer-webp-enc` (first released on 2026-12-24).
+- `oxideav-webp` and `zune-heic` are young. Before relying on them, test them on real photos, including iPhone originals and damaged files. A decoder panic must fail only that request.
 - Replacing an encoder bumps the pipeline version in the fingerprint, so variants are regenerated on request. Stored originals are not affected.
 
 ## 6. Authorization
@@ -285,6 +329,8 @@ Backends sign access offline with a shared secret, in the style of AWS Signature
 | Carried in | Cookie or `Authorization: Bearer` | `token` query parameter | `key`, `iat`, `exp`, `sig` query parameters |
 | Allows | A list of grants | Upload to one bucket, scope and media type | `GET` and `HEAD` of one exact path |
 | Default maximum lifetime | 24 hours | 1 hour | 7 days |
+
+The Rust implementation is described in [`packages/moxyd_auth/SPEC.md`](packages/moxyd_auth/SPEC.md).
 
 ### Key derivation
 
@@ -405,7 +451,7 @@ enum MediaType {
 - `list` and `delete` are accepted only from the `Authorization` header, never from a cookie. This prevents CSRF.
 - A write token can be reused until it expires, so a retry may create a second object. This is accepted in v1.
 - `token` and `sig` must be removed from access logs. Responses carry `Referrer-Policy: no-referrer`.
-- Grants work per tenant parameter. Access to a single object is given with a signed URL.
+- The narrowest grant is one tenant parameter value. Tokens cannot name a single object, by design: access to one object is given only with a signed URL.
 
 ## 7. TTL and deletion
 
@@ -456,6 +502,7 @@ body:   chunks of 64 KiB plaintext, each followed by a 16-byte tag
 **S3**
 
 - Keys are time-ordered, so current uploads share a key prefix, and S3 limits request rates per prefix. One upload costs several PUTs (`_orig`, `_meta`, index, variants). Load-test before relying on high upload rates.
+- If one stream of uploads ever outgrows this, an optional random segment before `aa` can be added for new buckets without changing existing paths. AWS guarantees 3,500 writes per second per partition, roughly 700 image uploads, so v1 does without it.
 - Add a lifecycle rule that aborts incomplete multipart uploads.
 - For an archive, enable bucket versioning: encryption does not protect against deletion.
 
@@ -465,6 +512,11 @@ body:   chunks of 64 KiB plaintext, each followed by a 16-byte tag
 - Several replicas need a shared volume.
 - Each upload creates several files and folders. Watch inode usage.
 
+**Operation** (in `moxyd_proxy`)
+
+- Graceful shutdown: on SIGTERM, stop accepting requests, finish the current ones within a time limit, then exit.
+- OpenTelemetry logs, metrics and traces, exported over OTLP. Tokens, signatures and keys never appear in them.
+
 ## 10. Plan
 
 **v1** is the full set below. The steps are build order, not separate releases.
@@ -472,11 +524,13 @@ body:   chunks of 64 KiB plaintext, each followed by a 16-byte tag
 | Step | Scope |
 |---|---|
 | 1 | Config, S3 and fs, storage layout, tenants with parameters, encryption |
-| 2 | Signed tokens, signed read URLs, Rust SDK, `public` / `private` access |
+| 2 | Signed tokens, signed read URLs, Rust SDK (`moxyd_auth`), `public` / `private` access |
 | 3 | `files`: upload, type checks, read with `Range` |
 | 4 | `images`: variants, JPEG, PNG and lossy WebP output, HEIC input, `Accept`, on-request generation |
 | 5 | `sync` and `default_sync` |
 | 6 | TTL enforced on read, `export` |
+| 7 | Graceful shutdown, OpenTelemetry logs, metrics and traces |
+| 8 | `cdn: revalidate`, tested with Cloudflare, CloudFront and nginx |
 
 **v2:** `gc`, index, listing, deletion, `verify`.
 
@@ -484,6 +538,36 @@ body:   chunks of 64 KiB plaintext, each followed by a 16-byte tag
 
 Config options that are not implemented yet are rejected at startup, not ignored. In v1 expired objects return 404 but still occupy storage until `gc` ships. The index can be added to existing data by scanning the bucket.
 
-**After v1, if needed:** AVIF output through `image` (pure Rust, but slow), and libwebp instead of `webp-rust` if encoding speed matters.
+**After v1, if needed:** AVIF output through `image` (pure Rust, but slow).
 
 **Not in v1:** one-time write tokens, a gRPC token endpoint.
+
+## 11. Crates
+
+```
+moxyd_cli -> moxyd_proxy -> moxyd_core -> moxyd_storage, moxyd_image, moxyd_auth
+```
+
+| Crate | Responsibility |
+|---|---|
+| `moxyd_storage` | Writes, reads, deletes and encrypts objects. The only crate that knows paths |
+| `moxyd_image` | Turns one image into variants, with its own queue and limits |
+| `moxyd_auth` | Issues and verifies tokens and signed URLs. Also the Rust SDK for backends |
+| `moxyd_core` | Everything that is moxyd but not HTTP: config, upload and read flow, `_meta`, file type checks, TTL, generating variants |
+| `moxyd_proxy` | HTTP only: URLs, `Accept`, headers, cookies, status codes, graceful shutdown, telemetry. A library |
+| `moxyd_cli` | The only binary, `moxyd` |
+| `moxyd_gc`, v2 | Deletes expired objects and leftovers. Uses `moxyd_core` |
+
+- `moxyd_storage`, `moxyd_image` and `moxyd_auth` do not depend on each other or on `moxyd_core`.
+- There is no separate crate for `files`: files and images share almost all logic, which lives in `moxyd_core`.
+
+Commands:
+
+```
+moxyd serve
+moxyd config check
+moxyd key generate
+moxyd token read | write | url
+moxyd export
+moxyd gc | verify          # v2
+```
