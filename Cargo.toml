@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["packages/moxyd_auth", "packages/moxyd_config","packages/moxyd_core", "packages/moxyd_image", "packages/moxyd_proxy", "packages/moxyd_storage", "packages/moxyd_types"]
+members = ["packages/moxyd_auth", "packages/moxyd_cli", "packages/moxyd_config","packages/moxyd_core", "packages/moxyd_image", "packages/moxyd_proxy", "packages/moxyd_storage", "packages/moxyd_types"]
 
 [workspace.package]
 license = "Apache-2.0"

@@ -5,7 +5,7 @@ mod syntax;
 
 use std::collections::HashSet;
 
-use moxyd_auth::{RuleTenant, Urls};
+use moxyd_auth::Urls;
 use moxyd_core::Parameter;
 use moxyd_image::SourceFormat;
 use moxyd_proxy::Cors;
@@ -316,10 +316,8 @@ fn issuers(config: &raw::Config, expanded: &Expanded, problems: &mut Problems) {
                 problems.add(path, message);
                 continue;
             };
-            for (i, tenant) in rule.tenants.iter().enumerate() {
-                if let RuleTenant::Named(name) = tenant
-                    && !bucket.tenants.contains_key(name)
-                {
+            for (i, name) in rule.tenants.iter().enumerate() {
+                if !bucket.tenants.contains_key(name) {
                     let path = format!("{path}.tenants[{i}]");
                     let name = quoted(&path, name, expanded);
                     let message = format!("there is no tenant {name} in bucket `{}`", rule.bucket);

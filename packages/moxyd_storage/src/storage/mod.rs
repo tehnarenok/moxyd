@@ -4,7 +4,11 @@ mod read;
 use std::{collections::HashMap, ops::RangeBounds, pin::pin, sync::Arc};
 
 use bytes::{Bytes, BytesMut};
-use futures::{Stream, StreamExt, future::try_join_all};
+use futures::{
+    Stream, StreamExt, TryStreamExt,
+    future::{ready, try_join_all},
+    stream::BoxStream,
+};
 use moxyd_types::{ObjectId, is_name};
 use opendal::Writer;
 
@@ -16,7 +20,7 @@ use crate::{
     crypto::{Encryptor, Keyring, MAGIC},
     error::{BoxError, Error, Result},
     path::join,
-    tree::{ObjectKey, object_dir, uuid_dir},
+    tree::{ObjectKey, bucket_dir, object_dir, object_of_meta, uuid_dir},
 };
 
 /// Cheap to clone and safe to share between tasks.
@@ -112,7 +116,7 @@ impl Storage {
         S: Stream<Item = Result<Bytes, BoxError>> + Send,
     {
         key.validate()?;
-        let bucket = self.bucket(&key.object)?;
+        let bucket = self.bucket(&key.object.bucket)?;
         let encryptor = bucket
             .encryption
             .then(|| {
@@ -153,7 +157,7 @@ impl Storage {
     /// an error inside `ReadObject::body`.
     pub async fn read(&self, key: &ObjectKey, range: impl RangeBounds<u64>) -> Result<ReadObject> {
         key.validate()?;
-        let bucket = self.bucket(&key.object)?;
+        let bucket = self.bucket(&key.object.bucket)?;
 
         read::read(bucket, &self.inner.keys, key, read::Requested::new(range)).await
     }
@@ -162,7 +166,7 @@ impl Storage {
     /// interrupted deletion can be repeated. A missing object is not an error.
     pub async fn delete(&self, object: &ObjectId) -> Result<()> {
         object.validate().map_err(Error::invalid_object)?;
-        let backend = &self.bucket(object)?.backend;
+        let backend = &self.bucket(&object.bucket)?.backend;
         let dir = object_dir(object, &backend.prefix);
         let meta = join([dir.as_str(), META_FILE]);
 
@@ -177,11 +181,32 @@ impl Storage {
             .await
     }
 
-    fn bucket(&self, object: &ObjectId) -> Result<&Bucket> {
-        self.inner
-            .buckets
-            .get(&object.bucket)
-            .ok_or(Error::UnknownBucket)
+    /// Every object of a bucket, or of one tenant in it. Not only of tenants that
+    /// are in the config: the caller may know them from an earlier one.
+    ///
+    /// An object is what has a `_meta`. Files at other paths than those of this
+    /// crate are skipped. The stream can go on after an error: on the filesystem,
+    /// only the objects in one folder are missing then. Call [`check`](Self::check)
+    /// before: a missing S3 bucket can look like an empty one.
+    pub fn objects(
+        &self,
+        bucket: &str,
+        tenant: Option<&str>,
+    ) -> Result<BoxStream<'static, Result<ObjectId>>> {
+        if tenant.is_some_and(|tenant| !is_name(tenant)) {
+            return Err(Error::InvalidKey("tenant name"));
+        }
+        let backend = &self.bucket(bucket)?.backend;
+        let prefix = backend.prefix.clone();
+        let bucket = bucket.to_owned();
+        Ok(backend
+            .walk(bucket_dir(&bucket, tenant, &prefix))
+            .try_filter_map(move |path| ready(Ok(object_of_meta(&path, &bucket, &prefix))))
+            .boxed())
+    }
+
+    fn bucket(&self, name: &str) -> Result<&Bucket> {
+        self.inner.buckets.get(name).ok_or(Error::UnknownBucket)
     }
 }
 

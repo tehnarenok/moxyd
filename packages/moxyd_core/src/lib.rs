@@ -2,7 +2,8 @@
 //! stored, and how a variant is found or made.
 //!
 //! The entry point is [`Core`]. Every function that a client can reach takes
-//! [`Credentials`], so nobody can forget to check them. See `SPEC.md`.
+//! [`Credentials`], so nobody can forget to check them. Only `objects` and
+//! `original` do not, they are for `moxyd_cli`. See `SPEC.md`.
 
 mod access;
 mod clock;
@@ -11,6 +12,7 @@ mod error;
 mod generate;
 mod memory;
 mod meta;
+mod original;
 mod read;
 mod store;
 mod tasks;
@@ -20,7 +22,7 @@ mod upload;
 use std::{collections::HashSet, fmt, sync::Arc, time::Duration};
 
 use bytes::Bytes;
-use futures::Stream;
+use futures::{Stream, stream::BoxStream};
 use moxyd_image::ImageProcessor;
 use moxyd_storage::Storage;
 use tokio::sync::oneshot;
@@ -34,6 +36,7 @@ pub use error::{BoxError, Error, Result};
 pub use moxyd_auth::{ObjectPath, UploadPath, UrlName};
 pub use moxyd_image::OutputFormat;
 pub use moxyd_storage::{MediaType, ObjectId};
+pub use original::Original;
 pub use read::{Found, Read};
 pub use upload::{MediaInfo, Uploaded, UploadedVariant};
 
@@ -182,6 +185,23 @@ impl Core {
             Err(Error::NotFound) => Ok(false),
             Err(err) => Err(err),
         }
+    }
+
+    /// **Without any check of access**, only for commands on the server itself.
+    /// Every object of a bucket or of one of its tenants, also expired ones.
+    /// `NotFound` if there is no such bucket. Can go on after an error, see
+    /// `Storage::objects`.
+    pub fn objects(
+        &self,
+        bucket: &str,
+        tenant: Option<&str>,
+    ) -> Result<BoxStream<'static, Result<ObjectId>>> {
+        self.inner.store.objects(bucket, tenant)
+    }
+
+    /// **Without any check of access**, like [`objects`](Self::objects).
+    pub async fn original(&self, object: &ObjectId) -> Result<Original> {
+        Original::find(self.inner.clone(), object.clone()).await
     }
 
     /// Refuses new uploads and generations with `Busy`, waits for the running

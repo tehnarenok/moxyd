@@ -323,14 +323,10 @@ pub struct Issuer {
 
 pub struct Rule {
     pub bucket: String,
-    pub tenants: Vec<RuleTenant>,
+    pub no_tenant: bool,                  // objects without a tenant
+    pub tenants: Vec<String>,
     pub any_param: bool,
     pub ops: Vec<Op>,                     // Read | Write | Delete
-}
-
-pub enum RuleTenant {
-    NoTenant,                             // `_default` in the config
-    Named(String),
 }
 ```
 
@@ -341,7 +337,7 @@ Access exists if the token, for reading **one** of its grants, and **one** rule 
 
 `Verifier::new` fails on an empty list of keys, an invalid or repeated key id (across all issuers), an unknown tenant name format or a maximum lifetime of 0.
 
-It also fails on a **secret that is used twice**, in one issuer or in two. Who knows the secret of one key could otherwise sign as the other, and get the rights of that issuer. A rule with an empty `tenants` or `ops` fails too, because it never matches. An empty `allow` is valid and turns the issuer off.
+It also fails on a **secret that is used twice**, in one issuer or in two. Who knows the secret of one key could otherwise sign as the other, and get the rights of that issuer. A rule with an empty `ops`, or with neither `no_tenant` nor `tenants`, fails too, because it never matches. An empty `allow` is valid and turns the issuer off.
 
 The types can be deserialized from the config with the `serde` feature. Unknown fields are rejected.
 

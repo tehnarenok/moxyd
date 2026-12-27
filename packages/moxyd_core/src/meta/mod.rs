@@ -96,7 +96,7 @@ impl Meta {
             media,
             content_type: content_type.into(),
             size,
-            sha256: sha256.iter().map(|byte| format!("{byte:02x}")).collect(),
+            sha256: hex(sha256),
         }
     }
 
@@ -115,9 +115,14 @@ impl Meta {
 
         let Version { version } = serde_json::from_slice(json)?;
         if version != VERSION {
-            return Err(format!("unsupported version {version} of `_meta`").into());
+            return Err(format!("unsupported version {version} of the metadata").into());
         }
         Ok(serde_json::from_slice(json)?)
+    }
+
+    /// Whether this is the content that was uploaded.
+    pub fn describes(&self, size: u64, sha256: Output<Sha256>) -> bool {
+        self.size == size && self.sha256 == hex(sha256)
     }
 
     fn belongs_to(&self, object: &ObjectId) -> bool {
@@ -144,6 +149,10 @@ impl Meta {
     }
 }
 
+fn hex(hash: Output<Sha256>) -> String {
+    hash.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 impl Store {
     /// `NotFound` if there is none, or if it belongs to another object.
     pub async fn load_meta(&self, object: &ObjectId) -> Result<Arc<Meta>> {
@@ -153,13 +162,16 @@ impl Store {
         };
         let file = self.read(&key, ..).await?;
         if file.size > MAX_LEN {
-            return Err(self.failed(&key, "`_meta` is too large"));
+            return Err(self.failed(&key, "the metadata is too large"));
         }
         let json: Vec<Bytes> = file.body.try_collect().await?;
         let meta = Meta::from_json(&json.concat()).map_err(|err| self.failed(&key, err))?;
 
         if !meta.belongs_to(object) {
-            tracing::error!(?object, "`_meta` belongs to another object, was it moved?");
+            tracing::error!(
+                ?object,
+                "the metadata belongs to another object, was it moved?"
+            );
             return Err(Error::NotFound);
         }
         Ok(Arc::new(meta))

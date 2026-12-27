@@ -6,7 +6,7 @@ mod faults;
 use std::{future::Future, io, ops::RangeBounds, time::Duration};
 
 use bytes::Bytes;
-use futures::{Stream, StreamExt, stream::BoxStream};
+use futures::{Stream, StreamExt, TryStreamExt, stream::BoxStream};
 use moxyd_storage::{ObjectId, ObjectKey, Storage};
 use tokio::time::timeout;
 
@@ -68,6 +68,30 @@ impl Store {
                 .map(move |bytes| bytes.map_err(|err| storage_failed(&key, err)))
                 .boxed(),
         })
+    }
+
+    /// See [`Storage::objects`].
+    pub fn objects(
+        &self,
+        bucket: &str,
+        tenant: Option<&str>,
+    ) -> Result<BoxStream<'static, Result<ObjectId>>> {
+        let failed = |err: moxyd_storage::Error| Error::Storage(std::sync::Arc::new(err));
+        let objects = self
+            .storage
+            .objects(bucket, tenant)
+            .map_err(|err| match err {
+                moxyd_storage::Error::UnknownBucket | moxyd_storage::Error::InvalidKey(_) => {
+                    Error::NotFound
+                }
+                err => failed(err),
+            })?;
+        Ok(objects
+            .map_err(move |err| {
+                tracing::error!(error = &err as &dyn std::error::Error, "listing failed");
+                failed(err)
+            })
+            .boxed())
     }
 
     /// An [`Error`] that `body` yields is returned as it is.

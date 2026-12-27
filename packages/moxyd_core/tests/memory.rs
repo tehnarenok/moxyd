@@ -15,8 +15,7 @@ use std::{
 use bytes::Bytes;
 use futures::{future::join_all, stream};
 use moxyd_auth::{
-    Issuer, IssuerKey, MaxLifetime, Op as Operation, Rule, RuleTenant, Scope, Secret, Signer,
-    Upload,
+    Issuer, IssuerKey, MaxLifetime, Op as Operation, Rule, Scope, Secret, Signer, Upload,
 };
 use moxyd_core::{
     Access, Bucket, Core, CoreConfig, CoreLimits, Credentials, Error, Images, MediaType, Mode,
@@ -107,7 +106,8 @@ fn config(dir: &TempDir) -> CoreConfig {
             max_lifetime: MaxLifetime::default(),
             allow: vec![Rule {
                 bucket: "photos".into(),
-                tenants: vec![RuleTenant::NoTenant],
+                no_tenant: true,
+                tenants: vec![],
                 any_param: false,
                 ops: vec![Operation::Write],
             }],

@@ -29,6 +29,8 @@ impl Proxy {
 }
 ```
 
+`PING` is the path `/ping`, for `moxyd ping` and for the layer of `moxyd_cli`, which does not log it.
+
 The caller opens the `listener` at `ProxyConfig::listen` and turns SIGTERM and SIGINT into `stop`. Tests use a free port and a channel.
 
 ## 2. Config
@@ -234,4 +236,4 @@ With a real `Core` on a temporary folder. Most call the router directly, section
 
 - `POST` and `DELETE …/_session`, root spec, section 6.
 - `DELETE` of objects, v2.
-- Spans, metrics and an access log without `token` and `sig`, together with all other crates.
+- Spans and metrics, together with all other crates. The log line of each request is written by `moxyd_cli`.

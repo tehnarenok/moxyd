@@ -152,7 +152,7 @@ What a constructor checks (`Storage::new`, `Verifier::new`, `ImageProcessor::new
 
 **Issuers**
 
-- Every rule names a bucket and tenants that exist. `_default` always exists. Without this check a typo only shows as a 403.
+- Every rule names a bucket and tenants that exist. Without this check a typo only shows as a 403.
 
 **Not implemented yet**
 

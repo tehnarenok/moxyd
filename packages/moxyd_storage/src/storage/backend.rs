@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use futures::{StreamExt, TryStreamExt, stream};
+use futures::{Stream, StreamExt, TryStreamExt, future::ready, stream};
 use opendal::{
     EntryMode, Metadata, Operator, Writer,
     layers::{RetryLayer, TimeoutLayer},
@@ -109,6 +109,50 @@ impl Backend {
             .map_ok(|buffer| buffer.to_bytes())
             .map_err(Error::backend);
         Ok(StoredStream::new(stream.boxed()))
+    }
+
+    /// Paths of all files below `dir`, one page or folder at a time. A missing
+    /// folder is an empty one.
+    ///
+    /// On the filesystem, a folder that cannot be read is an error in between,
+    /// and the others follow. On S3 there are no folders, so an error is the end.
+    pub fn walk(&self, dir: String) -> impl Stream<Item = Result<String>> + Send + use<> {
+        let operator = self.operator.clone();
+        // The recursive list of OpenDAL ends at the first error.
+        let recursive = self.dirs.is_none();
+        let start = (vec![dir], None);
+        stream::unfold(start, move |(mut dirs, mut current)| {
+            let operator = operator.clone();
+            async move {
+                loop {
+                    let Some((dir, entries)) = &mut current else {
+                        let dir: String = dirs.pop()?;
+                        match operator.lister_with(&dir).recursive(recursive).await {
+                            Ok(entries) => current = Some((dir, entries)),
+                            Err(err) => return Some((Err(err), (dirs, None))),
+                        }
+                        continue;
+                    };
+                    match entries.next().await {
+                        Some(Ok(entry)) if entry.metadata().mode() == EntryMode::DIR => {
+                            // The folder itself is listed too.
+                            if !recursive && entry.path() != dir {
+                                dirs.push(entry.path().to_owned());
+                            }
+                        }
+                        Some(Ok(entry)) => {
+                            return Some((Ok(entry.path().to_owned()), (dirs, current)));
+                        }
+                        Some(Err(err)) => return Some((Err(err), (dirs, None))),
+                        None => current = None,
+                    }
+                }
+            }
+        })
+        .map_err(Error::backend)
+        // Only a folder that is not there. `Storage::check` finds a missing S3
+        // bucket.
+        .filter(|path| ready(!matches!(path, Err(Error::NotFound))))
     }
 
     /// Files directly inside `dir`. A missing folder is an empty one.

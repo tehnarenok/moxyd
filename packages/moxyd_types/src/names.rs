@@ -53,7 +53,7 @@ mod tests {
         }
         for bad in [
             "",
-            crate::DEFAULT_TENANT,
+            "_default",
             "1a",
             "-a",
             "A",

@@ -21,7 +21,7 @@ use moxyd_types::ORIG_NAME;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-pub use self::choice::{Candidate, Choices, Wanted};
+pub use self::choice::{Candidate, Choices, Wanted, format_name};
 use crate::{
     Inner,
     access::GrantedBy,
@@ -209,7 +209,7 @@ impl Inner {
     pub fn not_an_image(&self, object: &ObjectId) -> Error {
         let key = key(object, Part::Meta);
         self.store
-            .failed(&key, "`_meta` does not describe an image")
+            .failed(&key, "the metadata does not describe an image")
     }
 }
 

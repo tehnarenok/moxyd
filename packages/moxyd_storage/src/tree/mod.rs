@@ -1,7 +1,7 @@
-use moxyd_types::{DEFAULT_TENANT, MediaType, ORIG_NAME, ObjectId, is_variant_file};
+use moxyd_types::{MediaType, ORIG_NAME, ObjectId, Tenant, is_variant_file};
 
 use crate::{
-    constants::{DATA_DIR, FILES_DIR, IMAGES_DIR, META_FILE, NO_VALUE},
+    constants::{DATA_DIR, DEFAULT_TENANT, FILES_DIR, IMAGES_DIR, META_FILE, NO_VALUE},
     error::{Error, Result},
     path::{join, join_dir},
 };
@@ -62,6 +62,40 @@ pub fn object_dir(object: &ObjectId, prefix: &str) -> String {
     join_dir([&uuid_dir(object, prefix), value.unwrap_or(NO_VALUE)])
 }
 
+/// Folder with all objects of a bucket, or of one tenant in it.
+pub fn bucket_dir(bucket: &str, tenant: Option<&str>, prefix: &str) -> String {
+    join_dir([prefix, DATA_DIR, bucket, tenant.unwrap_or_default()])
+}
+
+/// The object whose `_meta` is at `path`. `None` for every other path.
+pub fn object_of_meta(path: &str, bucket: &str, prefix: &str) -> Option<ObjectId> {
+    let rest = path.strip_prefix(&bucket_dir(bucket, None, prefix))?;
+    let segments: Vec<&str> = rest.split('/').collect();
+    let [tenant, media, _, _, _, _, id, value, META_FILE] = segments[..] else {
+        return None;
+    };
+
+    let object = ObjectId {
+        bucket: bucket.into(),
+        tenant: (tenant != DEFAULT_TENANT).then(|| Tenant {
+            name: tenant.into(),
+            value: (value != NO_VALUE).then(|| value.into()),
+        }),
+        media: match media {
+            FILES_DIR => MediaType::Files,
+            IMAGES_DIR => MediaType::Images,
+            _ => return None,
+        },
+        id: id.parse().ok()?,
+    };
+    let key = ObjectKey {
+        object,
+        part: Part::Meta,
+    };
+    // Also covers the folders that are not looked at above.
+    (key.validate().is_ok() && key.path(prefix) == path).then_some(key.object)
+}
+
 impl ObjectKey {
     pub(crate) fn validate(&self) -> Result<()> {
         self.object.validate().map_err(Error::invalid_object)?;
@@ -79,7 +113,6 @@ impl ObjectKey {
 
 #[cfg(test)]
 mod tests {
-    use moxyd_types::Tenant;
     use uuid::Uuid;
 
     use super::*;
@@ -126,11 +159,37 @@ mod tests {
 
                     key.validate().unwrap();
                     assert_eq!(key.path(""), expected);
+                    let object = (key.part == Part::Meta).then(|| key.object.clone());
+                    for prefix in ["", "prod/"] {
+                        let path = key.path(prefix);
+                        assert_eq!(object_of_meta(&path, "my-bucket", prefix), object);
+                    }
                     for prefix in ["prod", "prod/", "/prod//"] {
                         assert_eq!(key.path(prefix), format!("prod/{expected}"));
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn paths_of_nothing() {
+        let valid = format!("moxyd_data/my-bucket/users/_images/01/a2/a9/95/{ID}/123/_meta");
+        assert!(object_of_meta(&valid, "my-bucket", "").is_some());
+        for (from, to) in [
+            ("my-bucket", "other"),
+            ("users", "Users"),
+            ("_images", "images"),
+            ("/a2/", "/a3/"),
+            ("/a2/", "/"),
+            (ID, "01A2A995-DA60-7ABC-8DEF-0123456789AB"),
+            (ID, "x"),
+            ("123", "a b"),
+            ("users", "_default"),
+            ("_meta", "_meta/_meta"),
+        ] {
+            let path = valid.replace(from, to);
+            assert_eq!(object_of_meta(&path, "my-bucket", ""), None, "{path}");
         }
     }
 

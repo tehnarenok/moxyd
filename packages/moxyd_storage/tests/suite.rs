@@ -674,6 +674,58 @@ async fn delete() {
 }
 
 #[tokio::test]
+async fn objects() {
+    each(|env| async move {
+        let list = async |bucket: &str, tenant: Option<&str>| {
+            let objects = env.storage.objects(bucket, tenant).unwrap();
+            let mut objects: Vec<ObjectId> = objects.try_collect().await.unwrap();
+            objects.sort_by_key(|object| object.id);
+            objects
+        };
+        assert_eq!(list(SECRET, None).await, []);
+
+        let user = object(SECRET);
+        let mut no_tenant = object(SECRET);
+        no_tenant.tenant = None;
+        no_tenant.media = MediaType::Files;
+        // Starts like the name of the other one.
+        let mut similar = object(SECRET);
+        similar.tenant = Some(Tenant {
+            name: "users-old".into(),
+            value: None,
+        });
+        let unfinished = object(SECRET);
+        for object in [&user, &no_tenant, &similar, &object(PLAIN)] {
+            for part in [Part::Orig, Part::Variant("small_1.webp".into()), Part::Meta] {
+                let key = ObjectKey {
+                    object: object.clone(),
+                    part,
+                };
+                write(&env.storage, &key, b"data").await.unwrap();
+            }
+        }
+        write(&env.storage, &part(&unfinished, Part::Orig), b"data")
+            .await
+            .unwrap();
+        let foreign = raw_path(&part(&user, Part::Meta)).replace("/123/", "/a b/");
+        env.raw.write(&foreign, "data").await.unwrap();
+
+        assert_eq!(
+            list(SECRET, None).await,
+            [user.clone(), no_tenant, similar.clone()]
+        );
+        assert_eq!(list(SECRET, Some("users")).await, [user]);
+        assert_eq!(list(SECRET, Some("users-old")).await, [similar]);
+        assert_eq!(list(SECRET, Some("unknown")).await, []);
+
+        for (bucket, tenant) in [("unknown", None), (SECRET, Some("../users"))] {
+            assert!(env.storage.objects(bucket, tenant).is_err());
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn delete_removes_empty_folders() {
     let env = Env::fs();
     let key = orig(PLAIN);

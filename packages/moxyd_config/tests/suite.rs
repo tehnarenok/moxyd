@@ -1,6 +1,6 @@
 use std::{collections::HashMap, time::Duration};
 
-use moxyd_auth::{MaxLifetime, Op, PublicUrl, Rule, RuleTenant, Verifier};
+use moxyd_auth::{MaxLifetime, Op, PublicUrl, Rule, Verifier};
 use moxyd_config::{Config, Error};
 use moxyd_core::{
     Access, Bucket, CoreLimits, Files, Images, Mode, Parameter, Tenant, Unknown, Variant,
@@ -219,7 +219,8 @@ fn full_example() {
         issuer.allow,
         [Rule {
             bucket: "my-bucket".into(),
-            tenants: vec![RuleTenant::NoTenant, RuleTenant::Named("users".into())],
+            no_tenant: true,
+            tenants: vec!["users".into()],
             any_param: false,
             ops: vec![Op::Read, Op::Write, Op::Delete],
         }]
@@ -876,8 +877,8 @@ fn checks() {
             "issuers: {{ app: {{ keys: [{{ id: a, secret: '{SECRET}' }}], allow: [{{ {rule}, ops: [read] }}] }} }}"
         )
     };
-    let no_bucket = issuer("bucket: famly, tenants: [_default]");
-    let no_tenant = issuer("bucket: b, tenants: [_default, t, usres, _other]");
+    let no_bucket = issuer("bucket: famly, no_tenant: true");
+    let no_tenant = issuer("bucket: b, no_tenant: true, tenants: [t, usres, _default]");
 
     // Settings of the bucket, the top level, and the path of the only problem.
     let cases: &[(&str, &str, &str, &str)] = &[
@@ -1084,8 +1085,8 @@ fn checks() {
     assert_eq!(
         paths(&config),
         [
-            "issuers.app.allow[0].tenants[2]",
-            "issuers.app.allow[0].tenants[3]"
+            "issuers.app.allow[0].tenants[1]",
+            "issuers.app.allow[0].tenants[2]"
         ]
     );
 
@@ -1372,11 +1373,7 @@ fn checks_do_not_quote_variables() {
     let files = "files: { enabled: true }";
     let with = |setting: &str| format!("{files}\n{setting}");
     for (path, settings, top) in [
-        (
-            "issuers.a.allow[0].bucket",
-            files.into(),
-            issuer(key, "_default"),
-        ),
+        ("issuers.a.allow[0].bucket", files.into(), issuer(key, "t")),
         (
             "issuers.a.allow[0].tenants[0]",
             files.into(),
@@ -1631,16 +1628,18 @@ fn syntax_errors_have_their_place_once() {
 fn names_in_rules_are_shown_unless_they_are_variables() {
     let variable = "'${MOXYD_KEY_1}'";
     for (bucket, tenant, problem) in [
-        ("famly", "_default", "bucket: there is no bucket `famly`"),
-        (
-            variable,
-            "_default",
-            "bucket: there is no bucket with this name",
-        ),
+        ("famly", "t", "bucket: there is no bucket `famly`"),
+        (variable, "t", "bucket: there is no bucket with this name"),
         (
             "b",
             "usres",
             "tenants[0]: there is no tenant `usres` in bucket `b`",
+        ),
+        // Has no special meaning, `no_tenant` is for that.
+        (
+            "b",
+            "_default",
+            "tenants[0]: there is no tenant `_default` in bucket `b`",
         ),
         (
             "b",

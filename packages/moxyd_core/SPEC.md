@@ -16,7 +16,7 @@ Everything that is moxyd, but not HTTP: who may do what, how an upload is stored
 
 **Principles**
 
-- **No way around the access check.** Every function that a client can reach takes `Credentials`. There is no "is it allowed?" function that somebody could forget to call.
+- **No way around the access check.** Every function that a client can reach takes `Credentials`. Only `objects` and `original` do not: they are for `export` of `moxyd_cli`, and `moxyd_proxy` must not call them. There is no "is it allowed?" function that somebody could forget to call.
 - Whatever can be refused is refused before the storage is asked.
 - No caches. Two things are shared for a short time only: running generations and the memory limit.
 - `CoreConfig` is final. Nothing in it means "inherited".
@@ -39,6 +39,10 @@ impl Core {
     /// No I/O. Everything that can be decided without the storage.
     pub fn open(&self, path: &ObjectPath, credentials: &Credentials<'_>, accepted: &[OutputFormat]) -> Result<Found>;
     pub async fn exists(&self, object: &ObjectId, credentials: &Credentials<'_>) -> Result<bool>;
+
+    /// Without any check of access, only for commands of `moxyd_cli`.
+    pub fn objects(&self, bucket: &str, tenant: Option<&str>) -> Result<BoxStream<'static, Result<ObjectId>>>;
+    pub async fn original(&self, object: &ObjectId) -> Result<Original>;
 
     /// Refuses new work and waits for running tasks.
     pub async fn shutdown(&self, timeout: Duration);
@@ -218,6 +222,10 @@ The result can have another format than `Found` expected. `Read::etag` is always
 
 `_orig` and `_meta` are read in parallel: `_meta` has the content type. Ranges are supported only here.
 
+### Without credentials
+
+`Core::original` loads `_meta`, also of an expired object. `Original` tells the size and the extension, and its `read` compares size and SHA-256 with `_meta`. They are known only at the end, so the stream then ends with an error if they differ.
+
 ### ETag
 
 ```
@@ -362,6 +370,7 @@ src/
   generate/    section 6: running tasks, waiting
   memory/      source_memory, bytes with a permit
   meta/        section 8
+  original/    reading without credentials, for `export`
   read/        Found, Read, ETag, choice of the format
   store/       moxyd_storage with our errors, log and time limit
   tasks/       uploads and generations that outlive a client
@@ -391,5 +400,5 @@ With a filesystem storage in a temporary folder, a storage that can be made slow
 ## 14. Later
 
 - Spans, metrics and logs for all crates, as one task. Until then only `warn!` and `error!` where nobody else would see a problem.
-- `export`, still in v1 (step 6 of the plan). `gc`, `list` and `verify` in v2. They need listing in `moxyd_storage`, and take no `Credentials`: only `moxyd_cli` calls them.
+- `gc`, `list` and `verify` in v2. Like `export`, they take no `Credentials`: only `moxyd_cli` calls them.
 - Deleting one object over HTTP, v2.

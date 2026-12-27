@@ -19,6 +19,7 @@ use tokio::net::TcpListener;
 pub use config::{BucketHttp, Caching, Cdn, Cors, ProxyConfig};
 pub use error::{Error, Result};
 pub use moxyd_auth::PublicUrl;
+pub use routes::PING;
 
 use cors::CorsRules;
 

@@ -83,24 +83,22 @@ impl Default for MaxLifetime {
     feature = "serde",
     serde(
         deny_unknown_fields,
-        expecting = "settings such as `bucket`, `tenants` and `ops`"
+        expecting = "settings such as `bucket`, `no_tenant`, `tenants` and `ops`"
     )
 )]
 pub struct Rule {
     pub bucket: String,
-    pub tenants: Vec<RuleTenant>,
+    /// Objects without a tenant.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub no_tenant: bool,
+    /// Objects of these tenants.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub tenants: Vec<String>,
     /// Allows `Scope::Any` and `Param::Any`, that is read access to all users
     /// at once.
     #[cfg_attr(feature = "serde", serde(default))]
     pub any_param: bool,
     pub ops: Vec<Op>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RuleTenant {
-    /// Objects without a tenant, `_default` in the config.
-    NoTenant,
-    Named(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -150,19 +148,18 @@ impl Issuer {
             if !is_name(&rule.bucket) {
                 return fail(format!("invalid bucket name {:?}", rule.bucket));
             }
-            // Never matches, which would show only as a 403 later.
-            if rule.tenants.is_empty() || rule.ops.is_empty() {
+            // Both never match, which would show only as a 403 later.
+            if rule.ops.is_empty() {
+                return fail(format!("a rule for bucket {:?} has no `ops`", rule.bucket));
+            }
+            if !rule.no_tenant && rule.tenants.is_empty() {
                 return fail(format!(
-                    "a rule for bucket {:?} has no `tenants` or no `ops`",
+                    "a rule for bucket {:?} needs `no_tenant: true` or `tenants`",
                     rule.bucket
                 ));
             }
-            for tenant in &rule.tenants {
-                if let RuleTenant::Named(name) = tenant
-                    && !is_name(name)
-                {
-                    return fail(format!("invalid tenant name {name:?}"));
-                }
+            if let Some(name) = rule.tenants.iter().find(|name| !is_name(name)) {
+                return fail(format!("invalid tenant name {name:?}"));
             }
         }
 
@@ -175,10 +172,10 @@ impl Issuer {
             rule.bucket == target.bucket
                 && rule.ops.contains(&op)
                 && (rule.any_param || !through_any)
-                && rule.tenants.iter().any(|tenant| match tenant {
-                    RuleTenant::NoTenant => target.tenant.is_none(),
-                    RuleTenant::Named(name) => target.tenant.is_some_and(|t| t.name == name),
-                })
+                && match target.tenant {
+                    None => rule.no_tenant,
+                    Some(tenant) => rule.tenants.iter().any(|name| name == tenant.name),
+                }
         })
     }
 

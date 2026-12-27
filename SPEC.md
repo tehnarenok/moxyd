@@ -67,7 +67,8 @@ issuers:
       url: 7d
     allow:
       - bucket: my-bucket
-        tenants: [_default, users]
+        no_tenant: true          # objects without a tenant. Default: false
+        tenants: [users]         # and these tenants. Default: none
         any_param: false         # may it issue read tokens for all users at once
         ops: [read, write, delete]
 
@@ -151,7 +152,7 @@ encryption:
 issuers:
   app:
     keys: [{ id: app-1, secret: "${APP_SECRET}" }]
-    allow: [{ bucket: family, tenants: [_default], ops: [read, write] }]
+    allow: [{ bucket: family, no_tenant: true, ops: [read, write] }]
 buckets:
   family:
     storage: main
@@ -169,7 +170,8 @@ buckets:
 - `public_url` has no default. Without one in the server, every bucket needs its own.
 - `public_url` of a bucket **replaces** the one of the server as a whole, so `with_moxyd` is `true` again if the bucket does not repeat it.
 - `access`, `cdn`, `max_age` and `ttl` are inherited from the bucket when absent in a tenant. `never` is explicit; `null` is a config error.
-- Uploads without a tenant go to the built-in `_default` tenant, which uses the bucket settings. It cannot be declared in `tenants`; only issuer rules refer to it by name.
+- Objects without a tenant use the settings of the bucket. In issuer rules they are `no_tenant: true`. A rule needs that or at least one tenant.
+- **Users never need internal names.** What starts with `_` belongs to the storage layout (section 3). It is invalid in the config and does not appear in user documentation, output of commands, logs or error messages. Only `_orig` and `_session` are also parts of URLs, and those come ready from moxyd or the SDK. One exception: errors of the storage, in logs and in the output of commands, may contain the path of a file, so that whoever runs moxyd can find it. Clients never get it.
 - Bucket, tenant and variant names match `[a-z][a-z0-9_-]*`. A leading `_` is reserved for moxyd, so tenants may be called `files`, `images` or `default`. No other names are forbidden.
 - `pattern` is matched against the whole value. Regardless of it, values are limited to 128 bytes of `[A-Za-z0-9._-]` and cannot be `.`, `..` or `_`.
 - `public_url.base` is a full `http(s)` URL, never only a path, without a trailing slash, query or fragment. It can have a path, but no segment `moxyd`, that is what `with_moxyd` is for. moxyd uses `public_url` only to build URLs and cookie paths, never to route requests, and it ignores the `Host` header for this.
@@ -213,7 +215,7 @@ prod/moxyd_data/my-bucket/users/_images/01/a2/a9/95/01a2a995-da60-7…/123/_orig
 `<scope>` is empty, `<tenant>` or `<tenant>/<param>`, depending on the config. `<type>` is `files` or `images`.
 
 - Object URLs are parsed by segment count: the last three segments are always `<type>/<id>/<name>`, and what precedes them is the scope. A tenant named `images` is therefore not ambiguous. For uploads and single deletion the same applies to `<type>` and `<type>/<id>`, and for existence checks to `<type>/<id>`.
-- `_default` is not accepted in URLs, so each object has one address.
+- Objects without a tenant have only the address without a tenant, internal names are not accepted.
 - **moxyd always listens at `/moxyd/<bucket>/…`.** The segment `moxyd` is fixed. It separates objects from service URLs such as `/ping`, which are for the inside and need not be public.
 - URLs for clients are `<base>/moxyd/<bucket>/…`, or `<base>/<bucket>/…` with `with_moxyd: false`.
 - If clients use other URLs than moxyd itself, a reverse proxy rewrites them, and `public_url` only tells moxyd how they look outside:
@@ -593,7 +595,7 @@ body:   chunks of 64 KiB plaintext, each followed by a 16-byte tag
 **Operation**
 
 - Graceful shutdown (in `moxyd_proxy`): on SIGTERM, stop accepting requests, finish the current ones within a time limit, then exit.
-- OpenTelemetry logs, metrics and traces, exported over OTLP (set up in `moxyd_cli`). Tokens, signatures and keys never appear in them.
+- OpenTelemetry logs, metrics and traces, exported over OTLP (set up in `moxyd_cli` with `tracing-utils`). Tokens, signatures and keys never appear in them.
 
 ## 10. Plan
 
@@ -639,7 +641,7 @@ moxyd_storage, moxyd_image, moxyd_auth, moxyd_config -> moxyd_types
 | `moxyd_config` | The config file: YAML, variables, defaults and checks. **The only place with inheritance.** Every crate declares its own config, this one fills them in. Only `moxyd_cli` uses it. See [`packages/moxyd_config/SPEC.md`](packages/moxyd_config/SPEC.md) |
 | `moxyd_core` | Everything that is moxyd but not HTTP: access, upload and read flow, `_meta`, file type checks, TTL, generating variants. See [`packages/moxyd_core/SPEC.md`](packages/moxyd_core/SPEC.md) |
 | `moxyd_proxy` | HTTP only: URLs, `Accept`, headers, cookies, status codes, graceful shutdown. A library. See [`packages/moxyd_proxy/SPEC.md`](packages/moxyd_proxy/SPEC.md) |
-| `moxyd_cli` | The only binary, `moxyd`. Reads the config file and sets up telemetry; the other crates only use `tracing` |
+| `moxyd_cli` | The only binary, `moxyd`. Reads the config file and sets up telemetry; the other crates only use `tracing`. See [`packages/moxyd_cli/SPEC.md`](packages/moxyd_cli/SPEC.md) |
 | `moxyd_gc`, v2 | Deletes expired objects and leftovers. Uses `moxyd_core` |
 
 - `moxyd_storage`, `moxyd_image` and `moxyd_auth` do not depend on each other or on `moxyd_core`.
@@ -649,9 +651,10 @@ Commands:
 
 ```
 moxyd serve
+moxyd ping
 moxyd config check
 moxyd key generate
-moxyd token read | write | delete | url
+moxyd token read | write | url
 moxyd export
-moxyd gc | list | verify   # v2
+moxyd gc | list | verify | token delete   # v2
 ```

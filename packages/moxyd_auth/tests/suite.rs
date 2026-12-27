@@ -5,9 +5,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use base64::Engine;
 use moxyd_auth::{
     Deletion, DerivedKey, Error, Expected, Grant, Issuer, IssuerKey, MaxLifetime, MediaType,
-    ObjectId, ObjectPath, ObjectUrl, Op, Param, PublicUrl, Purpose, ROOT, Rule, RuleTenant, Scope,
-    Secret, Signer, Target, TargetTenant, Tenant, UnixDay, Upload, UploadPath, UrlName, Urls,
-    Verifier,
+    ObjectId, ObjectPath, ObjectUrl, Op, Param, PublicUrl, Purpose, ROOT, Rule, Scope, Secret,
+    Signer, Target, TargetTenant, Tenant, UnixDay, Upload, UploadPath, UrlName, Urls, Verifier,
 };
 use rand::{RngExt, SeedableRng, rngs::SmallRng};
 use serde_json::Value;
@@ -92,22 +91,18 @@ fn deletion(scope: Scope) -> Deletion {
     }
 }
 
-fn rule(tenants: &[RuleTenant], any_param: bool, ops: &[Op]) -> Rule {
+/// `None` stands for objects without a tenant.
+fn rule(tenants: &[Option<&str>], any_param: bool, ops: &[Op]) -> Rule {
     Rule {
         bucket: "my-bucket".into(),
-        tenants: tenants.into(),
+        no_tenant: tenants.contains(&None),
+        tenants: tenants.iter().flatten().map(|&name| name.into()).collect(),
         any_param,
         ops: ops.into(),
     }
 }
 
-fn named(name: &str) -> RuleTenant {
-    RuleTenant::Named(name.into())
-}
-
-fn all_tenants() -> [RuleTenant; 3] {
-    [RuleTenant::NoTenant, named("public"), named("users")]
-}
+const ALL_TENANTS: [Option<&str>; 3] = [None, Some("public"), Some("users")];
 
 fn issuer(allow: Vec<Rule>) -> Issuer {
     Issuer {
@@ -128,7 +123,7 @@ fn verifier_with(allow: Vec<Rule>) -> Verifier {
 /// Allows everything in `my-bucket`.
 fn verifier() -> Verifier {
     let ops = [Op::Read, Op::Write, Op::Delete];
-    verifier_with(vec![rule(&all_tenants(), true, &ops)])
+    verifier_with(vec![rule(&ALL_TENANTS, true, &ops)])
 }
 
 fn urls() -> Urls {
@@ -346,7 +341,7 @@ fn scopes_and_issuer_rules() {
 
     // Every set of tenants except the empty one, which is invalid, with and without `any_param`, every single op.
     for set in 1..8 {
-        let tenants: Vec<_> = all_tenants()
+        let tenants: Vec<_> = ALL_TENANTS
             .into_iter()
             .enumerate()
             .filter_map(|(i, tenant)| (set >> i & 1 == 1).then_some(tenant))
@@ -430,8 +425,8 @@ fn other_buckets_and_values() {
 fn rules_and_grants_are_not_combined() {
     // One rule has the tenant, the other one the operation.
     let verifier = verifier_with(vec![
-        rule(&[named("users")], false, &[Op::Write]),
-        rule(&[named("public")], true, &[Op::Read]),
+        rule(&[Some("users")], false, &[Op::Write]),
+        rule(&[Some("public")], true, &[Op::Read]),
     ]);
     let grants = [
         grant(user("123")),
@@ -444,10 +439,33 @@ fn rules_and_grants_are_not_combined() {
     assert!(!access.allows(&USER));
 
     // A grant through "any" does not spoil an exact one next to it.
-    let verifier = verifier_with(vec![rule(&[named("users")], false, &[Op::Read])]);
+    let verifier = verifier_with(vec![rule(&[Some("users")], false, &[Op::Read])]);
     let access = verifier.read_token(&token, at(NOW)).unwrap();
     assert!(access.allows(&USER));
     assert!(!access.allows(&OTHER_USER));
+}
+
+#[test]
+fn objects_without_a_tenant_need_no_tenant() {
+    let grants = [
+        grant(Scope::NoTenant),
+        grant(Scope::Any),
+        grant(user("123")),
+        grant(tenant("public", Param::None)),
+    ];
+    let token = signer().read_token(&grants, HOUR, at(NOW)).unwrap();
+    // The rule, then access without a tenant, to `public` and to `users`.
+    for (tenants, expected) in [
+        (&[None][..], [true, false, false]),
+        (&[Some("users")], [false, false, true]),
+        (&[Some("public"), Some("users")], [false, true, true]),
+        (&[None, Some("public")], [true, true, false]),
+    ] {
+        let verifier = verifier_with(vec![rule(tenants, true, &[Op::Read])]);
+        let access = verifier.read_token(&token, at(NOW)).unwrap();
+        let allowed = [NO_TENANT, PUBLIC, USER].map(|target| access.allows(&target));
+        assert_eq!(allowed, expected, "{tenants:?}");
+    }
 }
 
 // Tampering
@@ -1308,16 +1326,23 @@ fn invalid_issuers() {
         |i| i.max_lifetime.write = Duration::ZERO,
         |i| i.max_lifetime.delete = Duration::ZERO,
         |i| i.max_lifetime.url = Duration::ZERO,
-        |i| i.allow[0].tenants = vec![named("_default")],
+        |i| i.allow[0].tenants = vec!["_default".into()],
         |i| i.allow[0].bucket = "Bad".into(),
-        |i| i.allow[0].tenants.clear(),
+        |i| {
+            i.allow[0].no_tenant = false;
+            i.allow[0].tenants.clear();
+        },
         |i| i.allow[0].ops.clear(),
     ];
     for (i, break_it) in breakers.iter().enumerate() {
-        let mut issuer = issuer(vec![rule(&all_tenants(), false, &[Op::Read])]);
+        let mut issuer = issuer(vec![rule(&ALL_TENANTS, false, &[Op::Read])]);
         break_it(&mut issuer);
         assert!(is_invalid_config(Verifier::new(vec![issuer])), "{i}");
     }
+
+    // Neither of them.
+    let err = Verifier::new(vec![issuer(vec![rule(&[], false, &[Op::Read])])]).unwrap_err();
+    assert!(err.to_string().contains("`no_tenant: true`"), "{err}");
 
     // Repeated across issuers, with another secret.
     let mut other = issuer(vec![]);
@@ -1389,7 +1414,7 @@ fn errors_do_not_quote_misplaced_secrets() {
 
 #[test]
 fn extreme_maximum_lifetime() {
-    let mut issuer = issuer(vec![rule(&all_tenants(), true, &[Op::Read])]);
+    let mut issuer = issuer(vec![rule(&ALL_TENANTS, true, &[Op::Read])]);
     issuer.max_lifetime.read = Duration::MAX;
     let verifier = Verifier::new(vec![issuer]).unwrap();
     for lifetime in [HOUR, secs(i64::MAX as u64 - NOW)] {

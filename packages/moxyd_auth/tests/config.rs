@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use moxyd_auth::{Error, Issuers, MaxLifetime, Op, RuleTenant, Verifier};
+use moxyd_auth::{Error, Issuers, MaxLifetime, Op, Verifier};
 use serde_json::{Value, json};
 
 const SECRET: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
@@ -15,7 +15,8 @@ fn config() -> Value {
             "max_lifetime": { "read": "12h", "url": "2d" },
             "allow": [{
                 "bucket": "my-bucket",
-                "tenants": ["_default", "users"],
+                "no_tenant": true,
+                "tenants": ["users"],
                 "any_param": true,
                 "ops": ["read", "write", "delete"]
             }]
@@ -46,17 +47,43 @@ fn documented_shape() {
         }
     );
     let rule = &backend.allow[0];
-    assert_eq!(
-        rule.tenants,
-        [RuleTenant::NoTenant, RuleTenant::Named("users".into())]
-    );
+    assert!(rule.no_tenant);
+    assert_eq!(rule.tenants, ["users"]);
     assert!(rule.any_param);
     assert_eq!(rule.ops, [Op::Read, Op::Write, Op::Delete]);
 
     assert_eq!(other.max_lifetime, MaxLifetime::default());
     assert!(!other.allow[0].any_param);
+    assert!(!other.allow[0].no_tenant);
 
     Verifier::new(issuers).unwrap();
+}
+
+/// Each of them can be left out, but not both.
+#[test]
+fn no_tenant_or_tenants() {
+    let check = |rule: Value| {
+        let mut config = config();
+        config["backend"]["allow"][0] = rule;
+        Verifier::new(serde_json::from_value::<Issuers>(config).unwrap().0).map(drop)
+    };
+    let ops = ["read"];
+    assert_eq!(
+        check(json!({ "bucket": "b", "no_tenant": true, "ops": ops })),
+        Ok(())
+    );
+    assert_eq!(
+        check(json!({ "bucket": "b", "tenants": ["a"], "ops": ops })),
+        Ok(())
+    );
+    for neither in [
+        json!({ "bucket": "b", "ops": ops }),
+        json!({ "bucket": "b", "no_tenant": false, "tenants": [], "ops": ops }),
+        // Has no special meaning.
+        json!({ "bucket": "b", "tenants": ["_default"], "ops": ops }),
+    ] {
+        assert!(matches!(check(neither), Err(Error::InvalidConfig(_))));
+    }
 }
 
 #[test]

@@ -1,9 +1,8 @@
 use std::{collections::HashSet, fmt};
 
-use moxyd_types::DEFAULT_TENANT;
 use serde::{Deserialize, Deserializer, de};
 
-use super::{Issuer, IssuerKey, MaxLifetime, Rule, RuleTenant};
+use super::{Issuer, IssuerKey, MaxLifetime, Rule};
 
 /// `issuers` of the config: a map from names to settings.
 #[derive(Clone, Debug, Default)]
@@ -50,15 +49,5 @@ impl<'de> Deserialize<'de> for Issuers {
         }
 
         deserializer.deserialize_map(Visitor)
-    }
-}
-
-impl<'de> Deserialize<'de> for RuleTenant {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let name = String::deserialize(deserializer)?;
-        Ok(match name.as_str() {
-            DEFAULT_TENANT => Self::NoTenant,
-            _ => Self::Named(name),
-        })
     }
 }

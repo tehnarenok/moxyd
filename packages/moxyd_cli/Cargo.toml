@@ -1,0 +1,40 @@
+[package]
+name = "moxyd_cli"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+# `tracing-utils` is not on crates.io.
+publish = false
+
+[[bin]]
+name = "moxyd"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "0.8.9", default-features = false }
+clap = { version = "4.6.10", features = ["derive", "env"] }
+futures = "0.3.34"
+# Not used directly. `reqsign`, which signs requests to S3, logs the secret key at
+# `debug`. This removes `debug` and `trace` of all crates that use `log`, so that
+# no filter can turn them on. `tracing` is not affected.
+log = { version = "0.4", features = ["max_level_info"] }
+moxyd_auth = { path = "../moxyd_auth" }
+moxyd_config = { path = "../moxyd_config" }
+moxyd_core = { path = "../moxyd_core" }
+moxyd_proxy = { path = "../moxyd_proxy" }
+moxyd_types = { path = "../moxyd_types", features = ["serde"] }
+# This and `tracing-opentelemetry` must have the versions of `tracing-utils`,
+# otherwise `traceparent` is silently ignored.
+opentelemetry = "0.32.0"
+tokio = { version = "1.55.0", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tracing = "0.1.44"
+tracing-opentelemetry = "0.33.0"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-utils = { git = "https://github.com/tehnarenok/rs-utils", rev = "439070976c78ae0b59697c81169cad867af858ea" }
+
+[dev-dependencies]
+opentelemetry-proto = { version = "0.32.0", features = ["gen-tonic", "logs", "trace"] }
+serde_json = "1.0.157"
+tempfile = "3.27.0"
+tokio-stream = { version = "0.1", features = ["net"] }
+tonic = { version = "0.14", features = ["transport"] }

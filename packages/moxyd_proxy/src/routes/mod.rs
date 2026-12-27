@@ -20,8 +20,8 @@ use crate::{
     response::no_store,
 };
 
-/// Not under `/moxyd`: it need not be public.
-const PING: &str = "/ping";
+/// Tells whether moxyd is running. Not under `/moxyd`: it need not be public.
+pub const PING: &str = "/ping";
 
 pub async fn handle(State(shared): State<Arc<Shared>>, request: Request) -> Response {
     let (parts, body) = request.into_parts();

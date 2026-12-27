@@ -3,6 +3,7 @@
 
 mod access;
 mod log;
+mod original;
 mod read;
 mod upload;
 
@@ -14,8 +15,8 @@ use std::{
 use bytes::Bytes;
 use futures::{Stream, TryStreamExt, stream};
 use moxyd_auth::{
-    Deletion, Grant, Issuer, IssuerKey, MaxLifetime, Op as Operation, Param, Rule, RuleTenant,
-    Scope, Secret, Signer, Upload, Urls,
+    Deletion, Grant, Issuer, IssuerKey, MaxLifetime, Op as Operation, Param, Rule, Scope, Secret,
+    Signer, Upload, Urls,
 };
 use moxyd_image::{Limits, Output, SourceFormat, TransformConfig};
 use moxyd_storage::{
@@ -61,7 +62,7 @@ fn secret(byte: u8) -> Secret {
     Secret::from_base64(&text).unwrap()
 }
 
-fn issuer(name: &str, byte: u8, tenants: Vec<RuleTenant>) -> Issuer {
+fn issuer(name: &str, byte: u8, no_tenant: bool, tenants: &[&str]) -> Issuer {
     Issuer {
         name: name.into(),
         keys: vec![IssuerKey {
@@ -71,7 +72,8 @@ fn issuer(name: &str, byte: u8, tenants: Vec<RuleTenant>) -> Issuer {
         max_lifetime: MaxLifetime::default(),
         allow: vec![Rule {
             bucket: BUCKET.into(),
-            tenants,
+            no_tenant,
+            tenants: tenants.iter().map(|&name| name.into()).collect(),
             any_param: true,
             ops: vec![Operation::Read, Operation::Write, Operation::Delete],
         }],
@@ -108,7 +110,6 @@ fn config(dir: &TempDir) -> CoreConfig {
         ttl,
         serve_orig,
     };
-    let named = |name: &str| RuleTenant::Named(name.into());
     CoreConfig {
         storage: StorageConfig {
             storages: HashMap::from([(
@@ -140,12 +141,8 @@ fn config(dir: &TempDir) -> CoreConfig {
             ..Limits::default()
         },
         issuers: vec![
-            issuer(
-                "app",
-                1,
-                vec![RuleTenant::NoTenant, named("users"), named("public")],
-            ),
-            issuer("other", 2, vec![named("public")]),
+            issuer("app", 1, true, &["users", "public"]),
+            issuer("other", 2, false, &["public"]),
         ],
         limits: CoreLimits {
             source_memory: 8 << 20,

@@ -19,8 +19,8 @@ use axum::{
 };
 use http_body_util::BodyExt;
 use moxyd_auth::{
-    Grant, Issuer, IssuerKey, MaxLifetime, Op as Operation, Param, Rule, RuleTenant, Scope, Secret,
-    Signer, Upload, Urls,
+    Grant, Issuer, IssuerKey, MaxLifetime, Op as Operation, Param, Rule, Scope, Secret, Signer,
+    Upload, Urls,
 };
 use moxyd_core::{
     Access, Bucket, Core, CoreConfig, CoreLimits, Files, Images, MediaType, Mode, OutputFormat,
@@ -203,15 +203,15 @@ fn core_config(dir: &TempDir) -> CoreConfig {
             allow: names
                 .into_iter()
                 .map(|name| {
-                    let named = |name: &str| RuleTenant::Named(name.into());
                     let tenants = match name {
-                        SAFE => vec![named("users"), named("cdn"), named("public")],
-                        STRICT => vec![named("a")],
-                        _ => vec![],
+                        SAFE => &["users", "cdn", "public"][..],
+                        STRICT => &["a"],
+                        _ => &[],
                     };
                     Rule {
                         bucket: name.into(),
-                        tenants: [vec![RuleTenant::NoTenant], tenants].concat(),
+                        no_tenant: true,
+                        tenants: tenants.iter().map(|&name| name.into()).collect(),
                         any_param: true,
                         ops: vec![Operation::Read, Operation::Write],
                     }

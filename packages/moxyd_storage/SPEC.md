@@ -11,7 +11,7 @@ Callers describe **what** they want with an `ObjectKey`. Paths, file names, encr
 | Building and validating paths | HTTP, tokens, access rules |
 | Streaming write and read, byte ranges | Generating UUIDs (the proxy does it) |
 | Encryption and key selection | Content of `Meta`, type detection, hashing, size limits |
-| Deleting an object | Public listing, TTL and `gc` (later) |
+| Deleting an object, listing for commands | Listing for clients, TTL and `gc` (later) |
 | S3 and filesystem backends | Image processing, variant fingerprints |
 
 The layout and the encrypted file format are defined in the root [`SPEC.md`](../../SPEC.md), sections 3 and 8.
@@ -100,6 +100,9 @@ impl Storage {
 
     /// Deletes the whole upload with all its parts.
     pub async fn delete(&self, object: &ObjectId) -> Result<()>;
+
+    /// Every object of a bucket, or of one tenant in it.
+    pub fn objects(&self, bucket: &str, tenant: Option<&str>) -> Result<BoxStream<'static, Result<ObjectId>>>;
 }
 
 pub struct ReadObject {
@@ -136,6 +139,14 @@ pub struct ReadObject {
 - `_meta` is removed last, so an interrupted deletion can be repeated.
 - Deleting a missing object succeeds.
 - On the filesystem, also removes the empty `<value>` and `<uuid7>` folders. It leaves `aa/bb/cc/dd` in place, because a parallel upload may be using them.
+
+### objects
+
+- An object is what has a `_meta`. An unfinished upload is not listed, and neither is a file at any other path.
+- Tenants need not be in the config, so objects of a renamed one are found too.
+- On the filesystem, a folder that cannot be read is an error in the stream, and the other folders follow. On S3 the first error is the end.
+- A stream, so the size of the bucket does not matter for memory. In no particular order.
+- A missing S3 bucket can look like an empty one, so call `check` before.
 
 ## 4. Encryption
 
@@ -232,5 +243,6 @@ A wrong master key under a known id cannot be told apart from damage and is repo
 - **Failed input stream:** nothing is visible afterwards.
 - **Wrong storage:** a missing root folder is rejected and not created; `check` fails for an unknown S3 bucket; a server that never answers gives an error in time.
 - **File replaced during a read:** the read starts over and returns the new version.
+- **Objects:** all of a bucket or a tenant, without unfinished uploads and foreign files.
 - **Delete:** all parts are gone, a repeat succeeds, neighbouring objects are untouched.
 - The same suite runs against the filesystem and an S3-compatible server.

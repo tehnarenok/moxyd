@@ -6,6 +6,8 @@ pub const DATA_DIR: &str = "moxyd_data";
 /// that the final rename stays on one volume.
 pub const TMP_DIR: &str = "moxyd_tmp";
 
+/// In the place of a tenant, for objects without one. Not a valid name.
+pub const DEFAULT_TENANT: &str = "_default";
 pub const NO_VALUE: &str = "_";
 pub const FILES_DIR: &str = "_files";
 pub const IMAGES_DIR: &str = "_images";

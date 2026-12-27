@@ -20,7 +20,7 @@ mod verifier;
 pub use access::{Deletion, Grant, Param, Scope, Target, TargetTenant, Upload};
 #[cfg(feature = "serde")]
 pub use config::Issuers;
-pub use config::{Issuer, IssuerKey, MaxLifetime, Op, Rule, RuleTenant};
+pub use config::{Issuer, IssuerKey, MaxLifetime, Op, Rule};
 pub use error::{Error, Result};
 pub use keys::{DerivedKey, Purpose, Secret, UnixDay};
 pub use moxyd_types::{MediaType, ObjectId, Tenant};
