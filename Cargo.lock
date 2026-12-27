@@ -1698,7 +1698,7 @@ dependencies = [
 
 [[package]]
 name = "moxyd_cli"
-version = "0.1.0-rc.1"
+version = "0.1.0"
 dependencies = [
  "axum",
  "bytes",
