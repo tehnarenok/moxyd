@@ -18,8 +18,7 @@ infer = { version = "0.22.0", default-features = false, features = ["alloc"] }
 moxyd_auth = { path = "../moxyd_auth" }
 moxyd_image = { path = "../moxyd_image" }
 moxyd_storage = { path = "../moxyd_storage" }
-moxyd_types = { path = "../moxyd_types" }
-regex = "1.13.2"
+moxyd_types = { path = "../moxyd_types", features = ["pattern"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.11.3"

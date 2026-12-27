@@ -10,7 +10,7 @@ type Source = Arc<dyn std::error::Error + Send + Sync>;
 /// new error.
 #[derive(Clone, Debug, thiserror::Error)]
 pub enum Error {
-    /// Only returned by `Core::new` and `Parameter::new`.
+    /// Only returned by `Core::new`.
     #[error("invalid config: {0}")]
     InvalidConfig(String),
     #[error("bad request: {0}")]
@@ -34,13 +34,18 @@ pub enum Error {
     InvalidImage(#[source] Source),
     #[error("range starts beyond the end of the file, size is {size}")]
     RangeNotSatisfiable { size: u64 },
+    /// The write token works only once, and the upload that used it has left
+    /// nothing to answer with.
+    #[error("the token was already used")]
+    AlreadyUsed,
     /// The client was too slow.
     #[error("the upload took too long")]
     Timeout,
     /// The body of the client failed, usually because it went away.
     #[error("the upload was interrupted")]
     Input(#[source] Source),
-    /// Memory or the image queue is full, or `shutdown` was called.
+    /// Memory or the image queue is full, an upload with the same token is
+    /// running, or `shutdown` was called.
     #[error("too busy")]
     Busy,
     /// Already logged, the client gets no details.

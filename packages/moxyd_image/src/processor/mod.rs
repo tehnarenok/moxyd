@@ -107,6 +107,10 @@ struct Inner {
     workers: Workers,
 }
 
+/// One of the `max_queue` places for an image. See [`ImageProcessor::place`].
+#[derive(Debug)]
+pub struct Place(OwnedSemaphorePermit);
+
 /// Permits are counted in `u32`, so bytes would end at 4 GiB.
 const MEMORY_UNIT: u64 = 1024;
 
@@ -234,6 +238,38 @@ impl ImageProcessor {
     where
         S: Stream<Item = Result<Bytes, BoxError>> + Send,
     {
+        let queue = self.inner.queue.clone();
+        self.process_when(|| queue.try_acquire_owned().ok().map(Place), input, job)
+            .await
+    }
+
+    /// Waits for a place in the queue, first come, first served, and as long as
+    /// it takes. For callers that hold nothing yet that others need: whoever
+    /// calls `process` does not wait and gets `Busy`.
+    pub async fn place(&self) -> Result<Place> {
+        let queue = self.inner.queue.clone();
+        // The semaphore is never closed.
+        let place = queue.acquire_owned().await;
+        place.map(Place).map_err(|_| Error::Busy)
+    }
+
+    /// Like [`process`](Self::process), with a place from [`place`](Self::place).
+    pub async fn process_at<S>(&self, place: Place, input: S, job: Job) -> Result<Processed>
+    where
+        S: Stream<Item = Result<Bytes, BoxError>> + Send,
+    {
+        self.process_when(|| Some(place), input, job).await
+    }
+
+    async fn process_when<S>(
+        &self,
+        place: impl FnOnce() -> Option<Place>,
+        input: S,
+        job: Job,
+    ) -> Result<Processed>
+    where
+        S: Stream<Item = Result<Bytes, BoxError>> + Send,
+    {
         let pipelines = job
             .outputs
             .iter()
@@ -243,12 +279,7 @@ impl ImageProcessor {
             return Err(Error::config("a job needs at least one output"));
         }
 
-        let queue = self
-            .inner
-            .queue
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Error::Busy)?;
+        let Place(queue) = place().ok_or(Error::Busy)?;
         let data = timeout(self.inner.limits.queue_timeout, read(input))
             .await
             .map_err(|_| {

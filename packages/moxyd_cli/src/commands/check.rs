@@ -1,9 +1,10 @@
-use std::{collections::HashMap, time::Duration};
+use std::collections::HashMap;
 
 use moxyd_auth::{MediaType, Tenant, UploadPath, Urls};
 use moxyd_config::Config;
 use moxyd_core::{Access, Core, Visibility};
 use moxyd_proxy::{Caching, Cdn, Proxy, ProxyConfig};
+use moxyd_types::units::format_duration;
 
 use super::print;
 use crate::{args::ConfigArgs, config, error::Result};
@@ -74,10 +75,10 @@ fn row(bucket: &str, tenant: &str, access: &Access, caching: Caching, url: Strin
         bucket.into(),
         tenant.into(),
         visibility.into(),
-        access.ttl.map_or_else(|| "never".into(), duration),
+        access.ttl.map_or_else(|| "never".into(), format_duration),
         if access.serve_orig { "yes" } else { "no" }.into(),
         cdn.into(),
-        duration(caching.max_age),
+        format_duration(caching.max_age),
         url,
     ]
 }
@@ -112,22 +113,6 @@ fn sorted<T>(map: &HashMap<String, T>) -> Vec<(&String, &T)> {
     entries
 }
 
-/// In the largest unit without a rest, as one would write it in the config.
-fn duration(duration: Duration) -> String {
-    let millis = duration.as_millis();
-    let units = [
-        ("d", 86_400_000),
-        ("h", 3_600_000),
-        ("m", 60_000),
-        ("s", 1000),
-    ];
-    match units.iter().find(|(_, unit)| millis.is_multiple_of(*unit)) {
-        _ if millis == 0 => "0s".into(),
-        Some((name, unit)) => format!("{}{name}", millis / unit),
-        None => format!("{millis}ms"),
-    }
-}
-
 fn table(rows: Vec<Row>) -> String {
     let rows: Vec<Row> = [HEADER.map(Into::into)].into_iter().chain(rows).collect();
     let widths: [usize; HEADER.len()] =
@@ -140,26 +125,4 @@ fn table(rows: Vec<Row>) -> String {
         line.trim_end().to_owned()
     });
     lines.collect::<Vec<_>>().join("\n")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn durations() {
-        for (millis, expected) in [
-            (0, "0s"),
-            (1, "1ms"),
-            (1500, "1500ms"),
-            (30_000, "30s"),
-            (90_000, "90s"),
-            (300_000, "5m"),
-            (86_400_000, "1d"),
-            (90 * 86_400_000, "90d"),
-            (25 * 3_600_000, "25h"),
-        ] {
-            assert_eq!(duration(Duration::from_millis(millis)), expected);
-        }
-    }
 }

@@ -1,0 +1,35 @@
+[package]
+name = "moxyd_sdk"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+
+[features]
+default = ["client"]
+# Everything with requests: `exists`, `check_connection` and `upload`.
+client = ["dep:bytes", "dep:futures-util", "dep:reqwest", "dep:tokio", "uuid/serde", "uuid/v7"]
+# For an `endpoint` with `https`. Needs a C compiler.
+tls = ["client", "reqwest/rustls"]
+
+[dependencies]
+bytes = { version = "1.12.2", optional = true }
+futures-util = { version = "0.3.34", default-features = false, features = ["std"], optional = true }
+moxyd_auth = { path = "../moxyd_auth", features = ["serde"] }
+moxyd_types = { path = "../moxyd_types", features = ["pattern"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["stream"], optional = true }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.24"
+tokio = { version = "1.55.0", features = ["macros", "sync", "time"], optional = true }
+uuid = "1.29.0"
+
+[dev-dependencies]
+bytes = "1.12.2"
+cookie_store = { version = "0.22", default-features = false }
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
+tokio = { version = "1.55.0", features = ["io-util", "macros", "net", "rt-multi-thread", "test-util", "time"] }
+url = "2"
+
+[[test]]
+name = "requests"
+required-features = ["client"]

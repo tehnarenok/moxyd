@@ -4,9 +4,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use bytes::Bytes;
 use futures::{Stream, StreamExt, TryStreamExt, future::ready, stream};
 use opendal::{
-    EntryMode, Metadata, Operator, Writer,
+    EntryMode, ErrorKind, Metadata, Operator, Writer,
     layers::{RetryLayer, TimeoutLayer},
     services::{Fs, S3},
 };
@@ -15,8 +16,7 @@ use super::read::StoredStream;
 use crate::{
     config::{BackendConfig, S3Config},
     constants::{
-        CHECK_TIMEOUT, DEFAULT_REGION, FS_PART_SIZE, S3_IO_TIMEOUT, S3_PART_SIZE, S3_STAT_TIMEOUT,
-        TMP_DIR,
+        DEFAULT_REGION, FS_PART_SIZE, S3_IO_TIMEOUT, S3_PART_SIZE, S3_STAT_TIMEOUT, TMP_DIR,
     },
     error::{BoxError, Error, Result},
     path::join_dir,
@@ -29,6 +29,9 @@ pub struct Backend {
     /// Filesystem only: removes folders without retries. A folder that is not
     /// empty is expected there, but OpenDAL treats that error as temporary.
     dirs: Option<Operator>,
+    /// For files that must not exist yet. On the filesystem without the folder
+    /// for unfinished writes: the final rename would replace an existing file.
+    exclusive: Operator,
     part_size: usize,
     /// Empty or ends with `/`.
     pub prefix: String,
@@ -40,18 +43,23 @@ impl Backend {
             Error::InvalidConfig(format!("storage {name:?}: {reason}"))
         };
 
-        let (operator, prefix, part_size) = match config {
-            BackendConfig::S3(config) => (s3(config), &config.prefix, S3_PART_SIZE),
+        let (operators, prefix, part_size) = match config {
+            BackendConfig::S3(config) => {
+                let operators = s3(config).map(|operator| (operator.clone(), operator));
+                (operators, &config.prefix, S3_PART_SIZE)
+            }
             BackendConfig::Fs(config) => {
                 let path = fs_root(&config.path).map_err(|reason| fail(&reason))?;
                 (fs(path), &config.prefix, FS_PART_SIZE)
             }
         };
-        let operator = operator.map_err(|err| fail(&err))?;
+        let (operator, exclusive) = operators.map_err(|err| fail(&err))?;
+        let retry = || RetryLayer::new().with_jitter();
 
         Ok(Self {
             dirs: matches!(config, BackendConfig::Fs(_)).then(|| operator.clone()),
-            operator: operator.layer(RetryLayer::new().with_jitter()),
+            operator: operator.layer(retry()),
+            exclusive: exclusive.layer(retry()),
             part_size,
             prefix: normalize_prefix(prefix.as_deref().unwrap_or_default())
                 .ok_or_else(|| fail(&"invalid prefix"))?,
@@ -61,12 +69,8 @@ impl Backend {
     /// Lists one entry under the prefix. OpenDAL's own `check` lists the root,
     /// which credentials limited to the prefix may not do.
     pub async fn check(&self) -> Result<(), BoxError> {
-        let list = async {
-            let mut entries = self.operator.lister_with(&self.prefix).limit(1).await?;
-            entries.try_next().await
-        };
-
-        tokio::time::timeout(CHECK_TIMEOUT, list).await??;
+        let mut entries = self.operator.lister_with(&self.prefix).limit(1).await?;
+        entries.try_next().await?;
         Ok(())
     }
 
@@ -76,6 +80,45 @@ impl Backend {
             .chunk(self.part_size)
             .await
             .map_err(|err| Error::Backend(err.into()))
+    }
+
+    /// For the few small files outside of `moxyd_data`. `None` if it is missing.
+    pub async fn read_small(&self, path: &str) -> Result<Option<Bytes>> {
+        match self.operator.read(path).await.map_err(Error::backend) {
+            Ok(content) => Ok(Some(content.to_bytes())),
+            Err(Error::NotFound) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Returns `false` if the file is there already: of several calls at once,
+    /// also from other processes, at most one gets `true`.
+    ///
+    /// On the filesystem, the file is empty for a moment, and stays so after a
+    /// crash. After a lost answer of S3, `false` can also mean the own file.
+    pub async fn create_new(&self, path: &str, content: Bytes) -> Result<bool> {
+        let written = self
+            .exclusive
+            .write_with(path, content)
+            .if_not_exists(true)
+            .await;
+        match written {
+            Ok(_) => Ok(true),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::ConditionNotMatch | ErrorKind::AlreadyExists
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(err) => Err(Error::Backend(err.into())),
+        }
+    }
+
+    pub async fn replace(&self, path: &str, content: Bytes) -> Result<()> {
+        let written = self.operator.write(path, content).await;
+        written.map(drop).map_err(|err| Error::Backend(err.into()))
     }
 
     pub async fn stat(&self, path: &str) -> Result<Metadata> {
@@ -232,14 +275,17 @@ fn fs_root(path: &Path) -> Result<&str, String> {
     Ok(root)
 }
 
-fn fs(root: &str) -> opendal::Result<Operator> {
+/// The usual operator, and the one for files that must not exist yet.
+fn fs(root: &str) -> opendal::Result<(Operator, Operator)> {
     // A system path, not a storage one: it is absolute and has its own rules.
     let tmp: PathBuf = Path::new(root).join(TMP_DIR).components().collect();
-    Operator::new(
-        Fs::default()
-            .root(root)
-            .atomic_write_dir(&tmp.to_string_lossy()),
-    )
+    let atomic = Fs::default()
+        .root(root)
+        .atomic_write_dir(&tmp.to_string_lossy());
+    Ok((
+        Operator::new(atomic)?,
+        Operator::new(Fs::default().root(root))?,
+    ))
 }
 
 fn normalize_prefix(prefix: &str) -> Option<String> {

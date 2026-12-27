@@ -388,15 +388,79 @@ async fn a_slow_storage_does_not_hold_memory_forever() {
     env.wait_until_idle().await;
 }
 
+/// The request ends, but the generation goes on waiting.
 #[tokio::test]
 async fn no_source_memory() {
-    let env = Env::new();
+    let env = Env::with(|config| config.limits.variant_wait = ms(200));
     let object = uploaded(&env, png(50, 50)).await;
-    let all = env.core.inner.memory.buffer(Some(8 << 20)).unwrap();
+    let before = env.files().len();
+    let all = env.core.inner.source_memory.buffer(Some(8 << 20)).unwrap();
     let result = env.read(&object, "lazy.webp", &[]).await;
     assert!(matches!(result, Err(Error::Busy)));
     drop(all);
+    env.wait_until_idle().await;
+    assert_eq!(env.files().len(), before + 1);
+    env.take_calls();
     env.read(&object, "lazy.webp", &[]).await.unwrap();
+    assert_eq!(env.take_calls(), [(READ, "variant")]);
+}
+
+/// A page with many new images.
+#[tokio::test(flavor = "multi_thread")]
+async fn many_missing_variants_at_once() {
+    let env = Env::with(|config| {
+        config.image_limits.max_queue = 1;
+        config.limits.source_memory = MAX_IMAGE;
+    });
+    let mut objects = Vec::new();
+    for _ in 0..60 {
+        objects.push(uploaded(&env, png(500, 500)).await);
+    }
+    let reads = objects
+        .iter()
+        .map(|object| env.read(object, "lazy.webp", &[]));
+    for read in join_all(reads).await {
+        read.unwrap();
+    }
+    env.wait_until_idle().await;
+}
+
+#[tokio::test]
+async fn the_line_is_not_endless() {
+    let env = Env::with(|config| {
+        config.limits.max_waiting_variants = 2;
+        config.limits.variant_wait = ms(100);
+    });
+    let object = uploaded(&env, png(50, 50)).await;
+    let other = uploaded(&env, png(50, 50)).await;
+    let all = env.core.inner.source_memory.buffer(Some(8 << 20)).unwrap();
+    // Three have a turn and wait for memory, so they are not in the line.
+    let names = [
+        (&object, "lazy.webp"),
+        (&object, "lazy.png"),
+        (&object, "first.png"),
+        (&other, "lazy.webp"),
+        (&other, "lazy.png"),
+    ];
+    for (object, name) in names {
+        let result = env.read(object, name, &[]).await;
+        assert!(matches!(result, Err(Error::Busy)), "{name}");
+    }
+    let running = env.core.inner.running.len();
+    let result = env.read(&other, "first.png", &[]).await;
+    assert!(matches!(result, Err(Error::Busy)));
+    assert_eq!((running, env.core.inner.running.len()), (5, 5));
+
+    // Whoever still waits for a turn does not hold up the end.
+    let started = std::time::Instant::now();
+    let shutdown = env.core.shutdown(ms(5000));
+    let free = async {
+        tokio::time::sleep(ms(100)).await;
+        drop(all);
+    };
+    futures::future::join(shutdown, free).await;
+    assert!(started.elapsed() < ms(4000));
+    assert!(env.core.inner.running.is_empty());
 }
 
 #[tokio::test]

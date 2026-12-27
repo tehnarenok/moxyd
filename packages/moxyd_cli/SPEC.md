@@ -24,17 +24,20 @@ The only binary, `moxyd`. It connects the other crates with the outside: argumen
 moxyd serve
 moxyd ping
 moxyd config check [--connect]
+moxyd config sdk <issuer> [--key <id>] [--no-env]
+moxyd config diff <old> <new> [--fail-on error|warn|never] [--no-env]
 moxyd key generate
 moxyd token read <area>... [--lifetime 1h]
-moxyd token write <area> files|images [--max-size 10MiB] [--lifetime 5m] [--url]
+moxyd token write <area> files|images [--max-size 10MiB] [--lifetime 5m] [--url] [--many]
 moxyd token url <url> [--lifetime 1d]
 moxyd export <bucket> <dir> [--tenant <name>[/<value>]]
 ```
 
 | Option | Meaning |
 |---|---|
-| `-c`, `--config <path>` | Config file. Otherwise `MOXYD_CONFIG`, otherwise `moxyd.yaml` in the current folder. For all commands except `key` |
-| `--key <id>` | For `token`: which key signs. Needed only if the config has more than one |
+| `-c`, `--config <path>` | Config file. Otherwise `MOXYD_CONFIG`, otherwise `moxyd.yaml` in the current folder. For all commands except `key` and `config diff` |
+| `--key <id>` | For `token` and `config sdk`: which key signs. Needed only if there is more than one, in the config or for the issuer |
+| `--no-env` | For `config sdk` and `config diff`: variables do not have to be set, see `config sdk` |
 | `--version`, `--help` | |
 
 | Exit code | When |
@@ -52,7 +55,7 @@ An invalid config prints every problem of `moxyd_config::Error` on its own line,
 1. Install the handlers of signals. As process 1 of a container, moxyd would otherwise ignore SIGTERM.
 2. Read and parse the config.
 3. Start telemetry, section 5.
-4. `Core::new`, then `Core::check`. If a storage is not reachable, exit with 1: wrong credentials show at the start, and restarting is the job of Docker or systemd.
+4. `Core::new`, then `Core::prepare`. If a storage is not reachable, or an encryption key is not the one that was used there, exit with 1: wrong credentials show at the start, and restarting is the job of Docker or systemd.
 5. `Proxy::new`, router with the layer of section 6.
 6. Open the port. Only now, so `/ping` never answers before moxyd is ready.
 7. `Proxy::serve` until SIGTERM or SIGINT. It shuts down the connections and `Core` within `shutdown_timeout`.
@@ -79,7 +82,7 @@ It uses the port of `server.listen`, and 127.0.0.1 or ::1 if that is `0.0.0.0` o
 
 ### `config check`
 
-Everything that `serve` checks without the network: `Config::parse` and the constructors of `Core` and `Proxy`. With `--connect` also `Core::check`.
+Everything that `serve` checks without the network: `Config::parse` and the constructors of `Core` and `Proxy`. With `--connect` also `Core::check`: are the storages reachable, and are the encryption keys the right ones? It writes nothing.
 
 Then it prints what applies after inheritance, because `access: public` in a bucket also opens its tenants:
 
@@ -91,6 +94,57 @@ my-bucket  users   private  90d    yes         none  1d       https://my-bucket.
 ```
 
 The values come only from `Config`, so the table shows exactly what the other crates get. `-` stands for objects without a tenant. Sorted by bucket and tenant, `-` first.
+
+### `config sdk`
+
+Prints the config that a backend needs for `moxyd_sdk`, as JSON:
+
+```
+moxyd config sdk backend > ../backend/moxyd-sdk.json
+```
+
+- The backend is chosen by the name of its issuer. The file has only the buckets and tenants of its rules, with the operations that it may use there, and what the SDK has to know about them: `public_url`, names of variants, `pattern`, maximum lifetimes. The format is in the [spec of `moxyd_sdk`](../moxyd_sdk/SPEC.md), section 2.
+- **Never the secret.** stderr says which one belongs to the file: "the SDK also needs the secret of the key `backend-1`". So the file can be committed.
+- Always the same text for the same config, sorted by name. CI can compare it with the committed file: `moxyd config sdk backend --no-env | diff - moxyd-sdk.json`.
+- `--no-env` works without the secrets of the installation: a variable that is not set gets a placeholder, 32 bytes in base64 that are derived from its name. This fits every key and text. A setting where it does not fit, such as a duration, is an error that names the variable. So is a placeholder in the printed file, for example in `public_url`.
+- An unknown issuer is an error that lists the known ones. So is an issuer without rules.
+
+`moxyd_config` builds it (`Config::for_sdk`), this command only prints.
+
+### `config diff`
+
+Shows what a new config breaks **before** it is deployed:
+
+```
+$ git show main:moxyd.yaml | moxyd config diff - moxyd.yaml --no-env
+error  data    buckets.family.tenants.users.ttl           90d -> 30d, older objects expire at once
+error  links   buckets.family.images.variants.small       removed, its URLs are 404
+warn   access  buckets.archive.ttl                        30d -> never, expired objects can be read again
+warn   cost    buckets.family.images.variants.preview     all its images are made again
+warn   check   issuers.backend                            the config for `moxyd_sdk` changes, make it again
+2 errors, 3 warnings
+```
+
+| Level | Meaning |
+|---|---|
+| `error` | Something that works now stops working for sure, or it cannot be taken back |
+| `warn` | It depends on the data or the use, more is possible than before, or it only costs work |
+
+The second column says what is affected: `data`, `links`, `access`, `cost`, or `check` if somebody has to look. Every change and its level is defined in the [spec of `moxyd_config`](../moxyd_config/SPEC.md), section 10. Settings are compared after inheritance.
+
+| `--fail-on` | Exit code 1 |
+|---|---|
+| `error` (default) | If there is an error |
+| `warn` | If there is an error or a warning |
+| `never` | Never, for a change that is wanted |
+
+- 0 otherwise, 2 if one of the configs is invalid.
+- `-` reads one of the two from stdin.
+- The changes go to stdout, the line with the numbers to stderr. Without changes, stdout is empty.
+- It does not look at the storage, so it cannot say whether a bucket has objects at all.
+- With `--no-env`, two different variables always count as different values, even if they have the same content.
+
+`moxyd_config` compares (`Config::changes`), this command only prints.
 
 ### `key generate`
 
@@ -112,7 +166,7 @@ An `<area>` is written like the path of a URL, with the meaning of the token for
 | Command | Prints |
 |---|---|
 | `token read` | A token for the cookie |
-| `token write` | A token. With `--url` the complete URL for the upload |
+| `token write` | A token for one upload. With `--url` the complete URL for it. With `--many` it can be used until it expires, which needs `write_many` in `ops` |
 | `token url` | The URL or template with a signature |
 
 ```
@@ -123,7 +177,7 @@ curl --cookie "moxyd_token=$(moxyd token read family)" "https://media.example.co
 - **The result is checked with `Verifier` before it is printed.** A lifetime above `max_lifetime`, or an area that the issuer may not access, is an error here and not a 401 or 403 later. For an area with `*`, only the lifetime can be checked, and that `any_param` is on.
 - Bucket, tenant and value must exist in the config and match `pattern`.
 - `token url` refuses what would be a 404: a variant or a format that is not in the config, and `_orig` of an image without `serve_orig`. Whether the object exists is not checked.
-- `token url` adds the step of one hour to which signed URLs are rounded, so its longest `--lifetime` is one hour below `max_lifetime.url`.
+- `token url` adds the step of one hour to which signed URLs are rounded, so its longest `--lifetime` is one hour below `max_lifetime.read_url`.
 - Tokens cannot be revoked, so the default lifetimes are short.
 
 ### `export`
@@ -158,6 +212,8 @@ Lists objects with `moxyd_storage` and reads them without `Credentials` through 
 | `OTEL_EXPORTER_OTLP_ENDPOINT`, `…_LOGS_ENDPOINT`, `…_TRACES_ENDPOINT` | Where to export. Without them nothing is exported |
 | `OTEL_SERVICE_NAME` | Default: `moxyd` |
 
+**An empty variable counts as one that is not set**, because `${VAR:-}` in a file for Docker Compose makes such ones. `tracing-utils` and the libraries below it do not see it that way, so moxyd removes empty ones (`OTEL_*`, `RUST_LOG`, `STDOUT_LOGS_FILTER`) from its own environment at the very start, before there is a second thread.
+
 These are not in the config file, because they are the same for every program that uses `tracing-utils`. All other variables are used only through `${NAME}` in the config.
 
 ## 5. Telemetry
@@ -171,6 +227,7 @@ These are not in the config file, because they are the same for every program th
 | `with_otel_service_name` | `moxyd`, if `OTEL_SERVICE_NAME` is not set | The setting would win over the variable |
 | `with_logs_env_filter` | `warn,moxyd=info`, if neither `STDOUT_LOGS_FILTER` nor `RUST_LOG` is set | The default is only errors. That fits if a collector gets the rest, but most small installations have none |
 | `with_otel_tracer_name` | `moxyd` | |
+| `with_json_logs_formater` | Without `span` and `spans` | The line of a request has the method and the path already. `trace_id` stays, it is a field of its own |
 | Features | The default ones | `otel_logs_custom_processor` is not needed: without it, all batches arrived in a test |
 
 - **Dependency** by git with a fixed `rev`. `moxyd_cli` can then not be published on crates.io, which is fine for a binary.
@@ -239,8 +296,11 @@ Most run the real binary with a filesystem storage in a temporary folder.
 - **Config:** all problems are printed. The order of `--config`, `MOXYD_CONFIG` and `moxyd.yaml`.
 - **`token`:** every printed token and URL works against `serve`. Too long a lifetime, a foreign area, an unknown key and several keys without `--key` are errors.
 - **`config check`:** the table for the full example of the root spec.
+- **`config sdk`:** the file for the full example of the root spec. It has no secret, no places of other issuers, and works with `--no-env` in an empty environment. The tests of `moxyd_sdk` use its output.
+- **`config diff`:** the output above, every combination of `--fail-on` with errors, warnings and no changes, stdin, `--no-env` in an empty environment. No secret in the output, also with another key under the same id.
 - **`export`:** files are identical to the uploaded ones, with and without encryption. Interrupted and repeated. A damaged object, an unreadable folder or a path that is taken is reported, the others are exported. The test of the unreadable folder is skipped for root, so CI should run as an ordinary user. Modes of files and folders.
 - **Secrets:** a search for all secrets, tokens and signatures of the test in the whole output of `serve` at `RUST_LOG=trace`.
+- **Wrong encryption key:** `serve` and `config check --connect` exit with 1.
 - **Telemetry:** a small gRPC server as collector gets logs and traces, also those of the last second, and a request with `traceparent` continues its trace. With a collector that is missing or never answers, requests still work, and the exit takes at most `TELEMETRY_TIMEOUT` longer.
 
 ## 10. Later

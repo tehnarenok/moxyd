@@ -9,10 +9,19 @@ use std::{
 use axum::body::{Body, BodyDataStream};
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
+use moxyd_core::Unread;
 use tokio::{sync::oneshot, time::timeout};
 
 /// How long the rest of a refused body is read.
 const REFUSED_BODY_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How much of a body that is not wanted is read.
+pub enum Rest {
+    /// Of a refused one: only for a moment.
+    Refused,
+    /// Of an upload that is answered without it: as much as of any upload.
+    Repeated(Unread),
+}
 
 /// A stream that returns the body to its owner when it is dropped.
 pub struct Lent {
@@ -64,21 +73,36 @@ impl Drop for Lent {
     }
 }
 
-/// Reads what is left of a refused body and drops it, for a limited time.
-/// Browsers do not look at a response while they are still sending: they would
-/// report a broken connection instead of the status.
+/// Reads what is left of a body that is not wanted, and drops it.
+///
+/// Runs **after** the response, so nobody waits for it. The connection stays open
+/// as long as somebody reads the body. Without it, a client that is still sending
+/// would get a broken connection instead of the response.
 ///
 /// `waits` is for a client that asked for `100-continue`. It sends nothing
 /// before the body is read, so there is nothing to drop.
-pub async fn drain(returned: oneshot::Receiver<Returned>, waits: bool) {
-    let drain = async {
-        let Ok(Returned { mut body, was_read }) = returned.await else {
-            return;
-        };
-        if waits && !was_read {
-            return;
-        }
-        while let Some(Ok(_)) = body.next().await {}
+pub async fn drain(returned: oneshot::Receiver<Returned>, waits: bool, rest: Rest) {
+    let Ok(Returned { mut body, was_read }) = returned.await else {
+        return;
     };
-    let _ = timeout(REFUSED_BODY_TIMEOUT, drain).await;
+    if waits && !was_read {
+        return;
+    }
+    match rest {
+        Rest::Refused => {
+            let all = async { while let Some(Ok(_)) = body.next().await {} };
+            let _ = timeout(REFUSED_BODY_TIMEOUT, all).await;
+        }
+        Rest::Repeated(Unread {
+            max_size,
+            idle_timeout,
+        }) => {
+            let mut size = 0;
+            while size <= max_size
+                && let Ok(Some(Ok(part))) = timeout(idle_timeout, body.next()).await
+            {
+                size += part.len() as u64;
+            }
+        }
+    }
 }

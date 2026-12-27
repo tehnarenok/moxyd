@@ -12,11 +12,12 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use moxyd_auth::{ObjectId, ObjectPath, UploadPath};
+use moxyd_core::Unread;
 
 use crate::{
     Shared, cors,
     error::Refusal,
-    request::{Lent, credentials, drain, inside_moxyd},
+    request::{Lent, Rest, credentials, drain, inside_moxyd},
     response::no_store,
 };
 
@@ -27,26 +28,43 @@ pub async fn handle(State(shared): State<Arc<Shared>>, request: Request) -> Resp
     let (parts, body) = request.into_parts();
     let (body, returned) = Lent::new(body);
 
-    match route(&shared, &parts, body).await {
-        Ok(response) => response,
-        Err(refusal) => {
-            drain(returned, expects_continue(&parts.headers)).await;
-            refusal.into_response()
+    let (response, rest) = match route(&shared, &parts, body).await {
+        Ok(Answer { response, unread }) => (response, unread.map(Rest::Repeated)),
+        Err(refusal) => (refusal.into_response(), Some(Rest::Refused)),
+    };
+    if let Some(rest) = rest {
+        // Not awaited: the client gets the response at once.
+        tokio::spawn(drain(returned, expects_continue(&parts.headers), rest));
+    }
+    response
+}
+
+struct Answer {
+    response: Response,
+    /// Of an upload whose body was not needed.
+    unread: Option<Unread>,
+}
+
+impl From<Response> for Answer {
+    fn from(response: Response) -> Self {
+        Self {
+            response,
+            unread: None,
         }
     }
 }
 
 /// `body` is dropped by everything but an upload.
-async fn route(shared: &Shared, parts: &Parts, body: Lent) -> Result<Response, Refusal> {
+async fn route(shared: &Shared, parts: &Parts, body: Lent) -> Result<Answer, Refusal> {
     let path = parts.uri.path();
     let moxyd_path = inside_moxyd(path);
     let is_read = matches!(parts.method, Method::GET | Method::HEAD);
 
     if parts.method == Method::OPTIONS {
-        return Ok(options(parts, allowed(path, moxyd_path)));
+        return Ok(options(parts, allowed(path, moxyd_path)).into());
     }
     if path == PING && is_read {
-        return Ok(no_store(StatusCode::OK, "pong"));
+        return Ok(no_store(StatusCode::OK, "pong").into());
     }
 
     if let Some(path) = moxyd_path {
@@ -56,12 +74,12 @@ async fn route(shared: &Shared, parts: &Parts, body: Lent) -> Result<Response, R
             return upload::upload(shared, parts, &path, body).await;
         }
         if is_read && let Ok(path) = ObjectPath::parse(path) {
-            return read::read(shared, parts, &path).await;
+            return Ok(read::read(shared, parts, &path).await?.into());
         }
         if parts.method == Method::HEAD
             && let Ok(object) = ObjectPath::parse_unnamed(path)
         {
-            return exists(shared, parts, &object).await;
+            return Ok(exists(shared, parts, &object).await?.into());
         }
     }
 

@@ -78,6 +78,10 @@ pub struct Config {
     pub encryption: Option<EncryptionConfig>,
     #[serde(default)]
     pub issuers: Issuers,
+    /// Names of issuers with `max_lifetime.delete`. An `Issuer` does not tell
+    /// whether it was set.
+    #[serde(skip)]
+    pub delete_lifetimes: Vec<String>,
     #[serde(default)]
     pub image_processing: Limits,
     #[serde(default)]
@@ -123,7 +127,13 @@ fn with_moxyd() -> bool {
 )]
 pub struct CoreLimits {
     #[serde(deserialize_with = "units::optional_size")]
+    pub upload_memory: Option<u64>,
+    #[serde(deserialize_with = "units::optional_size")]
     pub source_memory: Option<u64>,
+    pub file_uploads: Option<usize>,
+    #[serde(deserialize_with = "units::optional_duration")]
+    pub variant_wait: Option<Duration>,
+    pub max_waiting_variants: Option<usize>,
     #[serde(deserialize_with = "units::optional_duration")]
     pub upload_idle_timeout: Option<Duration>,
     #[serde(deserialize_with = "units::optional_duration")]
@@ -293,12 +303,28 @@ pub fn read(mut tree: Value, expanded: &Expanded) -> Result<Config, Problem> {
         _ => None,
     };
 
+    let delete_lifetimes = delete_lifetimes(&tree);
+
     let mut config: Config = typed(tree, "", expanded)?;
+    config.delete_lifetimes = delete_lifetimes;
     config.storages = match storages {
         Some(storages) => read_storages(storages, expanded)?,
         None => return Err(Problem::new("", "missing field `storages`")),
     };
     Ok(config)
+}
+
+fn delete_lifetimes(tree: &Value) -> Vec<String> {
+    let issuers = tree.get("issuers").and_then(Value::as_mapping);
+    issuers
+        .into_iter()
+        .flatten()
+        .filter(|(_, issuer)| {
+            let lifetimes = issuer.get("max_lifetime");
+            lifetimes.is_some_and(|lifetimes| lifetimes.get("delete").is_some())
+        })
+        .filter_map(|(name, _)| Some(name.as_str()?.to_owned()))
+        .collect()
 }
 
 /// Not through `BackendConfig`: `serde` first copies an enum with a tag, and

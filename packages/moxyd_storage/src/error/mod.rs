@@ -18,7 +18,7 @@ pub enum Error {
     NotFound,
     #[error("range starts beyond the end of the file, size is {size}")]
     RangeNotSatisfiable { size: u64 },
-    /// Only returned by `Storage::check`.
+    /// Only returned by `Storage::check` and `Storage::prepare`.
     #[error("storage {storage:?} is not available")]
     Unavailable {
         storage: String,
@@ -32,6 +32,11 @@ pub enum Error {
     /// Written by a newer moxyd, or the version byte is damaged.
     #[error("unsupported encryption format version {version}")]
     UnsupportedVersion { version: u8 },
+    /// Only returned by `Storage::check` and `Storage::prepare`.
+    #[error(
+        "storage {storage:?}: encryption key {key_id} is not the one that was used in this storage"
+    )]
+    WrongEncryptionKey { storage: String, key_id: u32 },
     #[error("encryption key {key_id} is not in the config")]
     UnknownEncryptionKey { key_id: u32 },
     #[error("unencrypted file in an encrypted bucket")]

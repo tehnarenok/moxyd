@@ -25,7 +25,7 @@ use bytes::Bytes;
 use futures::{Stream, stream::BoxStream};
 use moxyd_image::ImageProcessor;
 use moxyd_storage::Storage;
-use tokio::sync::oneshot;
+use tokio::sync::{Semaphore, oneshot};
 
 pub use access::{Credentials, GrantedBy};
 pub use config::{
@@ -38,15 +38,15 @@ pub use moxyd_image::OutputFormat;
 pub use moxyd_storage::{MediaType, ObjectId};
 pub use original::Original;
 pub use read::{Found, Read};
-pub use upload::{MediaInfo, Uploaded, UploadedVariant};
+pub use upload::{MediaInfo, Unread, Uploaded, UploadedVariant};
 
 use access::Rules;
 use clock::Clock;
-use generate::Running;
+use generate::{Line, Running};
 use memory::Memory;
 use store::Store;
 use tasks::Tasks;
-use upload::Input;
+use upload::{Claims, Input};
 
 /// Cheap to clone. Create it once per process, otherwise the memory limits do
 /// not hold.
@@ -59,9 +59,17 @@ struct Inner {
     rules: Rules,
     store: Store,
     processor: ImageProcessor,
-    memory: Memory,
+    /// Images that are being uploaded.
+    upload_memory: Memory,
+    /// Originals that are read for variants.
+    source_memory: Memory,
+    /// One permit per upload of a file.
+    file_uploads: Semaphore,
+    /// Write tokens that are being used.
+    claims: Claims,
     limits: CoreLimits,
     running: Running,
+    line: Line,
     tasks: Tasks,
     clock: Clock,
 }
@@ -81,16 +89,38 @@ impl Core {
             let reason = "`storage` has other buckets than `buckets`";
             return Err(Error::InvalidConfig(reason.into()));
         }
-        let memory = Memory::new(limits.source_memory)?;
+        let upload_memory = Memory::new("upload_memory", limits.upload_memory)?;
+        let source_memory = Memory::new("source_memory", limits.source_memory)?;
         for (name, bucket) in &buckets {
-            if let Some(images) = &bucket.images
-                && !memory.can_hold(images.max_size)
-            {
-                return Err(Error::InvalidConfig(format!(
-                    "bucket {name:?}: `images.max_size` must not be above `source_memory`"
-                )));
+            let Some(images) = &bucket.images else {
+                continue;
+            };
+            for (setting, memory) in [
+                ("upload_memory", &upload_memory),
+                ("source_memory", &source_memory),
+            ] {
+                if !memory.can_hold(images.max_size) {
+                    return Err(Error::InvalidConfig(format!(
+                        "bucket {name:?}: `images.max_size` must not be above `{setting}`"
+                    )));
+                }
             }
         }
+        for (setting, count) in [
+            ("file_uploads", limits.file_uploads),
+            ("max_waiting_variants", limits.max_waiting_variants),
+        ] {
+            if !(1..=Semaphore::MAX_PERMITS).contains(&count) {
+                let reason = format!("`{setting}` must not be {count}");
+                return Err(Error::InvalidConfig(reason));
+            }
+        }
+        // One more than images are processed at once: the next original is then
+        // already read when a thread becomes free.
+        let line = Line::new(
+            image_limits.max_jobs.saturating_add(1),
+            limits.max_waiting_variants,
+        );
 
         let rules = Rules::new(issuers, buckets)?;
         let storage = Storage::new(storage).map_err(|err| {
@@ -105,18 +135,29 @@ impl Core {
                 rules,
                 store: Store::new(storage, limits.image_storage_timeout),
                 processor: ImageProcessor::new(image_limits)?,
-                memory,
+                upload_memory,
+                source_memory,
+                file_uploads: Semaphore::new(limits.file_uploads),
+                claims: Claims::default(),
                 limits,
                 running: Running::default(),
+                line,
                 tasks: Tasks::new(),
                 clock: Clock::default(),
             }),
         })
     }
 
-    /// For startup: are all storages reachable? Takes at most 15 seconds.
+    /// Are all storages reachable, and are the encryption keys the right ones?
+    /// Writes nothing and takes at most 15 seconds.
     pub async fn check(&self) -> Result<()> {
         self.inner.store.check().await
+    }
+
+    /// [`check`](Self::check) for the start of a server: also remembers new
+    /// encryption keys in the storages, so that a wrong one is noticed later.
+    pub async fn prepare(&self) -> Result<()> {
+        self.inner.store.prepare().await
     }
 
     /// `size` is the announced one, for an early refusal.
@@ -124,6 +165,9 @@ impl Core {
     /// Runs as a task that reads `body`. If the client goes away before the last
     /// byte, `body` must fail, and nothing is stored. If it goes away later, the
     /// upload is finished.
+    ///
+    /// With a token that works once and was used before, returns the answer of
+    /// that upload without reading `body`. See [`Uploaded::repeated`].
     pub async fn upload<S>(
         &self,
         area: &UploadPath,
@@ -144,7 +188,9 @@ impl Core {
         let (sender, result) = oneshot::channel();
         let (task, area) = (inner.clone(), area.clone());
         inner.tasks.spawn(async move {
-            let result = task.upload(area, allowed.rules, size, input).await;
+            let result = task
+                .upload(area, allowed.rules, allowed.once, size, input)
+                .await;
             // Nobody is there if the client went away.
             let _ = sender.send(result);
         })?;
@@ -204,10 +250,12 @@ impl Core {
         Original::find(self.inner.clone(), object.clone()).await
     }
 
-    /// Refuses new uploads and generations with `Busy`, waits for the running
-    /// ones, and stops what is left after `timeout`. Files that exist can still
-    /// be read.
+    /// Refuses new uploads and generations with `Busy`, also those that still
+    /// wait for their turn, waits for the running ones, and stops what is left
+    /// after `timeout`. Files that exist can still be read.
     pub async fn shutdown(&self, timeout: Duration) {
+        // Nothing is lost: what waits there is made at the next request.
+        self.inner.line.close();
         self.inner.tasks.shutdown(timeout).await;
     }
 }

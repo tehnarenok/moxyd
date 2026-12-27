@@ -146,6 +146,13 @@ impl ImageProcessor {
     pub async fn process<S>(&self, input: S, job: Job) -> Result<Processed>
     where
         S: Stream<Item = Result<Bytes, BoxError>> + Send;
+
+    /// Waits for a place in the queue, first come, first served.
+    pub async fn place(&self) -> Result<Place>;
+    /// Like `process`, but with a place that the caller already has.
+    pub async fn process_at<S>(&self, place: Place, input: S, job: Job) -> Result<Processed>
+    where
+        S: Stream<Item = Result<Bytes, BoxError>> + Send;
 }
 
 pub struct Job {
@@ -208,7 +215,7 @@ A job goes through three gates, always in this order:
 
 | Gate | Protects | When full |
 |---|---|---|
-| 1. Queue | Memory for source files that are waiting | `Busy` at once |
+| 1. Queue | Memory for source files that are waiting | `Busy` at once. `place` waits instead |
 | 2. Memory | Memory for decoded pixels | Waits |
 | 3. Jobs | CPU | Waits |
 
@@ -216,6 +223,7 @@ A job goes through three gates, always in this order:
 queue -> read input -> probe, check limits -> memory -> image thread
 ```
 
+- `place` has no time limit of its own. It is for callers that hold nothing while they wait, and read the source only when they have the place.
 - The fixed order prevents deadlocks: a job that holds memory waits only for a job slot, and those are always released.
 - Reading the input takes at most `queue_timeout`, then the job fails with `Input`. A job holds its place in the queue while reading, so callers pass complete data, never the body of a client request.
 - Waiting for gates 2 and 3 takes at most `queue_timeout` in total, then the job fails with `Busy`.

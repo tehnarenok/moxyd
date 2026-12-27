@@ -1,4 +1,5 @@
 mod backend;
+mod keys;
 mod read;
 
 use std::{collections::HashMap, ops::RangeBounds, pin::pin, sync::Arc};
@@ -11,12 +12,14 @@ use futures::{
 };
 use moxyd_types::{ObjectId, is_name};
 use opendal::Writer;
+use tokio::time::timeout;
+use uuid::Uuid;
 
 use self::backend::Backend;
 pub use self::read::ReadObject;
 use crate::{
     config::StorageConfig,
-    constants::META_FILE,
+    constants::{CHECK_TIMEOUT, META_FILE, USED_DIR},
     crypto::{Encryptor, Keyring, MAGIC},
     error::{BoxError, Error, Result},
     path::join,
@@ -36,7 +39,26 @@ struct Inner {
     keys: Keyring,
 }
 
+/// Name of a write token that works once.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TokenName {
+    /// Unix day on which the token expires.
+    pub day: u64,
+    pub hash: [u8; 32],
+}
+
+/// What is known about a write token that works once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TokenUse {
+    Unused,
+    /// Used, but by which object is not known yet, or never after a crash.
+    Unknown,
+    By(Uuid),
+}
+
 struct Bucket {
+    /// Name of the storage.
+    storage: String,
     backend: Backend,
     encryption: bool,
     allow_plaintext: bool,
@@ -72,6 +94,7 @@ impl Storage {
 
                 let bucket = Bucket {
                     backend: backend.clone(),
+                    storage: bucket.storage,
                     encryption: bucket.encryption,
                     allow_plaintext: bucket.allow_plaintext,
                 };
@@ -89,22 +112,66 @@ impl Storage {
     }
 
     /// Fails if a storage cannot be reached, for example because the S3 bucket
-    /// does not exist: `read` would only say `NotFound`. Meant for startup and
+    /// does not exist: `read` would only say `NotFound`. Also fails if an
+    /// encryption key is not the one that was used there. Writes nothing and
     /// takes at most 15 seconds.
     pub async fn check(&self) -> Result<()> {
-        let checks = self
-            .inner
-            .backends
-            .iter()
-            .map(|(name, backend)| async move {
-                backend.check().await.map_err(|source| Error::Unavailable {
-                    storage: name.clone(),
-                    source,
-                })
-            });
+        self.check_all(false).await
+    }
+
+    /// [`check`](Self::check) for the start of a server: also remembers the
+    /// encryption keys that a storage does not know yet.
+    pub async fn prepare(&self) -> Result<()> {
+        self.check_all(true).await
+    }
+
+    async fn check_all(&self, create: bool) -> Result<()> {
+        let inner = &self.inner;
+        let checks = inner.backends.iter().map(|(name, backend)| async move {
+            let unavailable = |source| Error::Unavailable {
+                storage: name.clone(),
+                source,
+            };
+            let check = async {
+                backend.check().await.map_err(unavailable)?;
+                match inner.encrypts(name) {
+                    true => keys::check(name, backend, &inner.keys, create).await,
+                    false => Ok(()),
+                }
+            };
+            timeout(CHECK_TIMEOUT, check)
+                .await
+                .unwrap_or_else(|err| Err(unavailable(err.into())))
+        });
 
         try_join_all(checks).await?;
         Ok(())
+    }
+
+    /// Whether an upload to `bucket` has used this token.
+    pub async fn token_use(&self, bucket: &str, token: &TokenName) -> Result<TokenUse> {
+        let backend = &self.bucket(bucket)?.backend;
+        let file = backend.read_small(&token.path(&backend.prefix)).await?;
+        Ok(match file {
+            None => TokenUse::Unused,
+            Some(content) => std::str::from_utf8(&content)
+                .ok()
+                .and_then(|id| Uuid::parse_str(id).ok())
+                .map_or(TokenUse::Unknown, TokenUse::By),
+        })
+    }
+
+    /// Marks a token as used by `object`. Returns `false` if it was used before,
+    /// see [`token_use`](Self::token_use): of several calls at once, also from
+    /// other processes, at most one gets `true`.
+    ///
+    /// After a lost answer of S3, `false` can also mean this very call.
+    pub async fn use_token(&self, object: &ObjectId, token: &TokenName) -> Result<bool> {
+        let backend = &self.bucket(&object.bucket)?.backend;
+        let content = object.id.to_string().into();
+        backend
+            .create_new(&token.path(&backend.prefix), content)
+            .await
     }
 
     /// Streams `body` into a file and returns the plaintext size.
@@ -207,6 +274,22 @@ impl Storage {
 
     fn bucket(&self, name: &str) -> Result<&Bucket> {
         self.inner.buckets.get(name).ok_or(Error::UnknownBucket)
+    }
+}
+
+impl Inner {
+    /// Whether an encrypted bucket is in this storage.
+    fn encrypts(&self, storage: &str) -> bool {
+        self.buckets
+            .values()
+            .any(|bucket| bucket.encryption && bucket.storage == storage)
+    }
+}
+
+impl TokenName {
+    fn path(&self, prefix: &str) -> String {
+        let name: String = self.hash.iter().map(|byte| format!("{byte:02x}")).collect();
+        join([prefix, USED_DIR, &self.day.to_string(), &name])
     }
 }
 

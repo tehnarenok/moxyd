@@ -2,17 +2,6 @@ use std::fs;
 
 use crate::support::*;
 
-/// Both files of the root spec, section 2.
-fn examples() -> [String; 2] {
-    let spec = concat!(env!("CARGO_MANIFEST_DIR"), "/../../SPEC.md");
-    let spec = fs::read_to_string(spec).unwrap();
-    let mut blocks = spec.split("```yaml\n").skip(1);
-    [(); 2].map(|()| {
-        let block = blocks.next().unwrap();
-        block.split_once("```").unwrap().0.into()
-    })
-}
-
 #[test]
 fn table_of_the_full_example() {
     let mut env = Env::with(&examples()[0]);

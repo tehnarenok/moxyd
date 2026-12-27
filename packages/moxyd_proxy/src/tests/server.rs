@@ -179,14 +179,105 @@ async fn refused_upload_gets_its_status() {
         );
     }
 
-    // One that never ends is answered after a while.
+    // One that never ends does not have to.
     let mut client = server.connect().await;
     let head = post_head("/safe/files", 1000);
     client.write_all(head.as_bytes()).await.unwrap();
     let begin = Instant::now();
     let answer = read_until(&mut client, "\r\n\r\n").await;
     assert!(answer.starts_with("HTTP/1.1 401"), "{answer}");
+    assert!(begin.elapsed() < ms(1000));
+    // Nobody waits for the rest forever.
+    read_all(&mut client).await;
     assert!((ms(1500)..ms(5000)).contains(&begin.elapsed()));
+}
+
+/// Like above, but the answer is the one of the first upload.
+#[tokio::test]
+async fn repeated_upload_gets_its_answer() {
+    let env = Env::new();
+    let server = start(&env, env.proxy.router()).await;
+    let path = env.upload_path(SAFE, "", "files");
+    let mut answers = Vec::new();
+    for (status, parts) in [("201", 1), ("200", 400)] {
+        let part = vec![0; 4];
+        let part = match parts {
+            1 => part,
+            // As much as the limit allows.
+            _ => vec![0; 700],
+        };
+        let mut client = server.connect().await;
+        let head = post_head(&path, parts * part.len());
+        client.write_all(head.as_bytes()).await.unwrap();
+        for _ in 0..parts {
+            client.write_all(&part).await.unwrap();
+        }
+        let answer = read_until(&mut client, "}").await;
+        let start = format!("HTTP/1.1 {status}");
+        assert!(answer.starts_with(&start), "{answer}");
+        answers.push(answer.split_once("\r\n\r\n").unwrap().1.to_owned());
+    }
+    assert_eq!(answers[0], answers[1]);
+}
+
+/// Longer than what is read of a refused one.
+#[tokio::test]
+async fn slow_repeated_upload_gets_its_answer() {
+    let env = Env::new();
+    let server = start(&env, env.proxy.router()).await;
+    let path = env.upload_path(SAFE, "", "files");
+    let part = vec![0; 10_000];
+    let send = async |client: &mut TcpStream, parts: usize, pause| {
+        let head = post_head(&path, parts * part.len());
+        client.write_all(head.as_bytes()).await.unwrap();
+        for _ in 0..parts {
+            sleep(pause).await;
+            client.write_all(&part).await.unwrap();
+        }
+        read_until(client, "}").await
+    };
+    let mut client = server.connect().await;
+    let first = send(&mut client, 1, ms(0)).await;
+    assert!(first.starts_with("HTTP/1.1 201"), "{first}");
+    // Twice, because the connection can still be used.
+    for _ in 0..2 {
+        let again = send(&mut client, 30, ms(100)).await;
+        assert!(again.starts_with("HTTP/1.1 200"), "{again}");
+        let json = |answer: &str| answer.split_once("\r\n\r\n").unwrap().1.to_owned();
+        assert_eq!(json(&again), json(&first));
+    }
+}
+
+/// The rest of a repeated upload has the limits of every upload.
+#[tokio::test]
+async fn repeated_upload_that_never_ends() {
+    let env = Env::with(|core, _| core.limits.upload_idle_timeout = ms(500));
+    let server = start(&env, env.proxy.router()).await;
+    let path = env.upload_path(SAFE, "", "files");
+    let mut client = server.connect().await;
+    let head = post_head(&path, 4) + "text";
+    client.write_all(head.as_bytes()).await.unwrap();
+    read_until(&mut client, "}").await;
+
+    // Stops in the middle.
+    let mut client = server.connect().await;
+    let head = post_head(&path, 1000) + "text";
+    client.write_all(head.as_bytes()).await.unwrap();
+    let begin = Instant::now();
+    let answer = read_all(&mut client).await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    assert!((ms(400)..ms(3000)).contains(&begin.elapsed()));
+
+    // Has no size, and is larger than allowed.
+    let mut client = server.connect().await;
+    let head =
+        format!("POST /moxyd{path} HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n");
+    client.write_all(head.as_bytes()).await.unwrap();
+    let chunk = [b"10000\r\n".as_slice(), &[0; 0x10000], b"\r\n"].concat();
+    let endless = async { while client.write_all(&chunk).await.is_ok() {} };
+    timeout(ms(10_000), endless)
+        .await
+        .expect("it is read forever");
 }
 
 /// A client that waits for a permission to send does not get it for nothing.
@@ -207,11 +298,17 @@ async fn refused_before_100_continue() {
     assert!(answer.starts_with("HTTP/1.1 401"), "{answer}");
     assert!(begin.elapsed() < ms(1000));
 
-    let (mut client, answer) = ask(&env.upload_path(SAFE, "", "files")).await;
+    let path = env.upload_path(SAFE, "", "files");
+    let (mut client, answer) = ask(&path).await;
     assert!(answer.starts_with("HTTP/1.1 100"), "{answer}");
     client.write_all(b"text").await.unwrap();
     let answer = read_until(&mut client, "\r\n\r\n").await;
     assert!(answer.starts_with("HTTP/1.1 201"), "{answer}");
+
+    let begin = Instant::now();
+    let (_, answer) = ask(&path).await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    assert!(begin.elapsed() < ms(1000));
 }
 
 /// Also without a size: an upload that was cut off must not look complete.

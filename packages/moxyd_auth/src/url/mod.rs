@@ -5,7 +5,7 @@ mod signed;
 use moxyd_types::{InvalidField, MediaType, ORIG_NAME, ObjectId, Tenant, is_name, is_url_variant};
 use uuid::Uuid;
 
-pub(crate) use signed::SignedParams;
+pub(crate) use signed::{Form, SignedParams};
 
 use crate::{
     access::{Scope, Target, media_name, parse_media},
@@ -15,18 +15,26 @@ use crate::{
 /// First segment of every path of objects in moxyd. The proxy uses it too.
 pub const ROOT: &str = "moxyd";
 const TEMPLATE: &str = "{variant}";
-/// Stands for all variants in a signed text. Not a valid name of one.
+/// In place of a name in a signed text. Neither is a valid name.
 const ALL_VARIANTS: &str = "*";
+const EXISTS: &str = "?";
 /// A valid id where none is needed.
 const ANY_ID: Uuid = Uuid::from_u128(0x7000_8000_0000_0000_0000);
 
 /// How clients reach moxyd: `<base>/moxyd/<bucket>/…`, or without `/moxyd`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PublicUrl {
     /// A full `http(s)` URL without a trailing slash. Can have a path.
     pub base: String,
     /// `false` if a reverse proxy adds `/moxyd`.
+    #[cfg_attr(feature = "serde", serde(default = "with_moxyd"))]
     pub with_moxyd: bool,
+}
+
+#[cfg(feature = "serde")]
+fn with_moxyd() -> bool {
+    true
 }
 
 /// Buckets and their `public_url`, the same values as in the config of moxyd.
@@ -287,40 +295,18 @@ impl ObjectPath {
         Target::new(&self.object.bucket, self.object.tenant.as_ref())
     }
 
+    /// Line 7 of the signed text.
+    pub(crate) fn signed_name(&self, all_variants: bool) -> &str {
+        match all_variants {
+            true => ALL_VARIANTS,
+            false => self.name.as_str(),
+        }
+    }
+
     /// The fields are public, so a path is not always the result of `parse`.
     pub(crate) fn validate(&self) -> Result<()> {
         validate_object(&self.object)?;
         self.name.validate(self.object.media)
-    }
-
-    /// The text that is signed, the same for both sides: one field per line,
-    /// always in this order. It is a protocol of its own and does not follow the
-    /// URL, so a new structure of URLs does not change any signature.
-    ///
-    /// Unambiguous only for a valid path, whose fields have no line breaks.
-    pub(crate) fn canonical(&self, all_variants: bool, key: &str, iat: &str, exp: &str) -> String {
-        let name = match all_variants {
-            true => ALL_VARIANTS,
-            false => self.name.as_str(),
-        };
-        let object = &self.object;
-        let tenant = object.tenant.as_ref();
-        [
-            "moxyd/v1/url",
-            &object.bucket,
-            // Never empty if there is one.
-            tenant.map_or("", |tenant| &tenant.name),
-            tenant
-                .and_then(|tenant| tenant.value.as_deref())
-                .unwrap_or_default(),
-            media_name(object.media),
-            &object.id.hyphenated().to_string(),
-            name,
-            key,
-            iat,
-            exp,
-        ]
-        .join("\n")
     }
 
     /// `[/<tenant>[/<value>]]/<type>/<id>/<name>`
@@ -374,7 +360,43 @@ fn unnamed_after_bucket(object: &ObjectId) -> String {
     format!("{area}/{}", object.id.hyphenated())
 }
 
-fn validate_object(object: &ObjectId) -> Result<()> {
+/// The text that is signed, the same for both sides: one field per line, always
+/// in this order. It is a protocol of its own and does not follow the URL, so a
+/// new structure of URLs does not change any signature.
+///
+/// Unambiguous only for a valid object and name, which have no line breaks.
+pub(crate) fn signed_text(
+    object: &ObjectId,
+    name: &str,
+    key: &str,
+    iat: &str,
+    exp: &str,
+) -> String {
+    let tenant = object.tenant.as_ref();
+    [
+        "moxyd/v1/url",
+        &object.bucket,
+        // Never empty if there is one.
+        tenant.map_or("", |tenant| &tenant.name),
+        tenant
+            .and_then(|tenant| tenant.value.as_deref())
+            .unwrap_or_default(),
+        media_name(object.media),
+        &object.id.hyphenated().to_string(),
+        name,
+        key,
+        iat,
+        exp,
+    ]
+    .join("\n")
+}
+
+/// The signed text of a question whether the object exists.
+pub(crate) fn signed_exists(object: &ObjectId, key: &str, iat: &str, exp: &str) -> String {
+    signed_text(object, EXISTS, key, iat, exp)
+}
+
+pub(crate) fn validate_object(object: &ObjectId) -> Result<()> {
     object.validate().map_err(|field| {
         Error::InvalidRequest(match field {
             InvalidField::Bucket => "invalid bucket name",
@@ -515,7 +537,7 @@ mod tests {
 
     /// Written out, because the text is a part of the protocol.
     #[test]
-    fn signed_text() {
+    fn text_of_every_form() {
         let path = |tenant: Option<(&str, Option<&str>)>, media, name| ObjectPath {
             object: ObjectId {
                 bucket: "my-bucket".into(),
@@ -559,9 +581,15 @@ mod tests {
                  01a2a995-da60-7000-8000-000000000001\n_orig\nkey-1\n10\n20",
             ),
         ] {
-            let text = path.canonical(all_variants, "key-1", "10", "20");
+            let name = path.signed_name(all_variants);
+            let text = signed_text(&path.object, name, "key-1", "10", "20");
             assert_eq!(text, expected);
             assert_eq!(text.split('\n').count(), 10);
         }
+        assert_eq!(
+            signed_exists(&user.object, "key-1", "10", "20"),
+            "moxyd/v1/url\nmy-bucket\nusers\n123\nimages\n\
+             01a2a995-da60-7000-8000-000000000001\n?\nkey-1\n10\n20"
+        );
     }
 }

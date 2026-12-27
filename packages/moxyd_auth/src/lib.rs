@@ -17,7 +17,7 @@ mod token;
 mod url;
 mod verifier;
 
-pub use access::{Deletion, Grant, Param, Scope, Target, TargetTenant, Upload};
+pub use access::{Deletion, Grant, OnceToken, Param, Scope, Target, TargetTenant, Upload};
 #[cfg(feature = "serde")]
 pub use config::Issuers;
 pub use config::{Issuer, IssuerKey, MaxLifetime, Op, Rule};
@@ -27,4 +27,4 @@ pub use moxyd_types::{MediaType, ObjectId, Tenant};
 pub use signer::Signer;
 pub use url::{Expected, ObjectPath, ObjectUrl, PublicUrl, ROOT, UploadPath, UrlName, Urls};
 pub use uuid::Uuid;
-pub use verifier::{DeleteAccess, ReadAccess, UrlAccess, Verifier, WriteAccess};
+pub use verifier::{DeleteAccess, ExistsAccess, ReadAccess, UrlAccess, Verifier, WriteAccess};

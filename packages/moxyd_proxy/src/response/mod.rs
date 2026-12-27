@@ -171,7 +171,12 @@ pub fn uploaded(urls: &Urls, uploaded: &Uploaded) -> Result<Response, Refusal> {
             variants: variants
                 .iter()
                 .map(|variant| {
-                    let formats = variant.formats.iter().copied().map(format_name).collect();
+                    let formats = variant
+                        .formats
+                        .iter()
+                        .copied()
+                        .map(OutputFormat::name)
+                        .collect();
                     (variant.name.as_str(), VariantJson { formats })
                 })
                 .collect(),
@@ -195,17 +200,12 @@ pub fn uploaded(urls: &Urls, uploaded: &Uploaded) -> Result<Response, Refusal> {
         Refusal::INTERNAL
     })?;
 
-    let mut response = no_store(StatusCode::CREATED, json);
+    let status = match uploaded.repeated {
+        Some(_) => StatusCode::OK,
+        None => StatusCode::CREATED,
+    };
+    let mut response = no_store(status, json);
     let headers = response.headers_mut();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     Ok(response)
-}
-
-/// In URLs and JSON, and after `image/` in a MIME type.
-pub fn format_name(format: OutputFormat) -> &'static str {
-    match format {
-        OutputFormat::Jpeg => "jpeg",
-        OutputFormat::Png => "png",
-        OutputFormat::Webp => "webp",
-    }
 }

@@ -213,13 +213,17 @@ fn core_config(dir: &TempDir) -> CoreConfig {
                         no_tenant: true,
                         tenants: tenants.iter().map(|&name| name.into()).collect(),
                         any_param: true,
-                        ops: vec![Operation::Read, Operation::Write],
+                        ops: vec![Operation::Read, Operation::ReadUrl, Operation::Write],
                     }
                 })
                 .collect(),
         }],
         limits: CoreLimits {
+            upload_memory: 8 << 20,
             source_memory: 8 << 20,
+            file_uploads: 32,
+            variant_wait: Duration::from_secs(50),
+            max_waiting_variants: 1000,
             upload_idle_timeout: ms(1000),
             image_upload_timeout: ms(20_000),
             image_storage_timeout: ms(20_000),

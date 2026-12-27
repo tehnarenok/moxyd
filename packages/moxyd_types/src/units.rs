@@ -29,6 +29,25 @@ pub fn parse_duration(text: &str) -> Option<Duration> {
     with_unit(text, &TIMES).map(Duration::from_millis)
 }
 
+/// In the largest unit without a rest, as one would write it in the config.
+pub fn format_size(size: u64) -> String {
+    format(size, &SIZES, "B")
+}
+
+/// Like [`format_size`]. Everything below a millisecond is cut off.
+pub fn format_duration(duration: Duration) -> String {
+    let millis = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+    format(millis, &TIMES, "s")
+}
+
+fn format(value: u64, units: &[(&str, u64)], unit_of_zero: &str) -> String {
+    let fitting = units.iter().filter(|(_, unit)| value.is_multiple_of(*unit));
+    match fitting.max_by_key(|(_, factor)| *factor) {
+        Some((unit, factor)) if value > 0 => format!("{}{unit}", value / factor),
+        _ => format!("{value}{unit_of_zero}"),
+    }
+}
+
 fn with_unit(text: &str, units: &[(&str, u64)]) -> Option<u64> {
     units.iter().find_map(|(unit, factor)| {
         let value = text.trim().strip_suffix(unit)?.trim_end();
@@ -142,6 +161,36 @@ mod tests {
         for bad in [json!(-1), json!(1.5), json!(true), json!(null)] {
             assert!(size(&bad).is_err(), "{bad}");
             assert!(optional_size(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn formatting() {
+        for (millis, expected) in [
+            (0, "0s"),
+            (1, "1ms"),
+            (1500, "1500ms"),
+            (30_000, "30s"),
+            (90_000, "90s"),
+            (300_000, "5m"),
+            (86_400_000, "1d"),
+            (90 * 86_400_000, "90d"),
+            (25 * 3_600_000, "25h"),
+        ] {
+            let duration = Duration::from_millis(millis);
+            assert_eq!(format_duration(duration), expected);
+            assert_eq!(parse_duration(expected), Some(duration));
+        }
+        for (size, expected) in [
+            (0, "0B"),
+            (1, "1B"),
+            (1025, "1025B"),
+            (1536 << 10, "1536KiB"),
+            (512 << 20, "512MiB"),
+            (3 << 30, "3GiB"),
+        ] {
+            assert_eq!(format_size(size), expected);
+            assert_eq!(parse_size(expected), Some(size));
         }
     }
 

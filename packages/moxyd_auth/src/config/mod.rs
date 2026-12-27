@@ -57,22 +57,23 @@ pub struct IssuerKey {
 pub struct MaxLifetime {
     #[cfg_attr(feature = "serde", serde(deserialize_with = "units::duration"))]
     pub read: Duration,
+    /// Signed URLs. Includes the step that they are rounded to.
+    #[cfg_attr(feature = "serde", serde(deserialize_with = "units::duration"))]
+    pub read_url: Duration,
+    /// Also for `Op::WriteMany`.
     #[cfg_attr(feature = "serde", serde(deserialize_with = "units::duration"))]
     pub write: Duration,
     #[cfg_attr(feature = "serde", serde(deserialize_with = "units::duration"))]
     pub delete: Duration,
-    /// Signed URLs. Includes the step that they are rounded to.
-    #[cfg_attr(feature = "serde", serde(deserialize_with = "units::duration"))]
-    pub url: Duration,
 }
 
 impl Default for MaxLifetime {
     fn default() -> Self {
         Self {
             read: 24 * HOUR,
+            read_url: 7 * 24 * HOUR,
             write: HOUR,
             delete: Duration::from_secs(300),
-            url: 7 * 24 * HOUR,
         }
     }
 }
@@ -102,18 +103,39 @@ pub struct Rule {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(rename_all = "lowercase"))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
 pub enum Op {
-    /// Signed URLs too.
+    /// Read tokens, for everything of one user, a tenant or a bucket.
     Read,
+    /// Signed URLs, each for one object.
+    ReadUrl,
+    /// Write tokens that work once.
     Write,
+    /// Write tokens that can be used until they expire.
+    WriteMany,
     Delete,
+}
+
+impl Op {
+    /// As in the config.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::ReadUrl => "read_url",
+            Self::Write => "write",
+            Self::WriteMany => "write_many",
+            Self::Delete => "delete",
+        }
+    }
 }
 
 impl MaxLifetime {
     pub(crate) fn longest(&self) -> Duration {
-        self.read.max(self.write).max(self.delete).max(self.url)
+        self.read
+            .max(self.read_url)
+            .max(self.write)
+            .max(self.delete)
     }
 }
 
@@ -135,9 +157,9 @@ impl Issuer {
         let max = &self.max_lifetime;
         for (name, lifetime) in [
             ("read", max.read),
+            ("read_url", max.read_url),
             ("write", max.write),
             ("delete", max.delete),
-            ("url", max.url),
         ] {
             if lifetime.as_secs() == 0 {
                 return fail(format!("`max_lifetime.{name}` is below one second"));

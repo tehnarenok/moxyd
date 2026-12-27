@@ -49,6 +49,15 @@ pub struct Upload {
     pub max_size: Option<u64>,
 }
 
+/// Names a write token that works once, to remember that it was used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct OnceToken {
+    /// Unix day on which it expires. After it, nobody has to remember it.
+    pub day: u64,
+    /// SHA-256 of the token without its signature.
+    pub hash: [u8; 32],
+}
+
 /// Permission to delete.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Deletion {

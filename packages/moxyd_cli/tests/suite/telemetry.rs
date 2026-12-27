@@ -85,6 +85,15 @@ fn collector_gets_everything() {
     let (code, output) = moxyd.stop();
     assert_eq!(code, 0, "{output}");
 
+    // Everything of a request is in its line once, with the trace.
+    let line = output
+        .lines()
+        .find(|line| line.contains(r#""message":"request""#))
+        .unwrap();
+    assert_eq!(line.matches(path).count(), 1, "{line}");
+    assert!(line.contains(TRACE), "{line}");
+    assert!(!line.contains("span\""), "{line}");
+
     let collected = collector.0.lock().unwrap();
     let all = format!("{:?} {:?}", collected.logs, collected.traces);
     assert!(!all.contains("visible"), "{all}");
@@ -150,6 +159,36 @@ fn second_signal_does_not_wait_for_the_collector() {
     let (code, output) = moxyd.stop();
     assert_eq!(code, 1, "{output}");
     assert!(begin.elapsed() < Duration::from_secs(3), "{output}");
+}
+
+/// As with `${VAR:-}` in Docker Compose.
+#[test]
+fn empty_variables() {
+    for names in [
+        &["OTEL_EXPORTER_OTLP_ENDPOINT"][..],
+        &["OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"],
+        &["OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"],
+        &["OTEL_SERVICE_NAME", "OTEL_LOGS_FILTER"],
+        &["STDOUT_LOGS_FILTER"],
+        &["RUST_LOG"],
+        &["STDOUT_LOGS_FILTER", "RUST_LOG"],
+    ] {
+        let mut env = Env::new();
+        for name in names {
+            env.set(name, "");
+        }
+        // Waits for the line that it is ready, which is at `info`.
+        let (code, output) = env.serve().stop();
+        assert_eq!(code, 0, "{names:?} {output}");
+    }
+
+    let mut env = Env::new();
+    env.set("STDOUT_LOGS_FILTER", "");
+    env.set("RUST_LOG", "moxyd=error");
+    let process = env.start();
+    std::thread::sleep(Duration::from_secs(1));
+    process.signal("TERM");
+    assert_eq!(process.wait(), (0, String::new()));
 }
 
 #[test]

@@ -1,0 +1,27 @@
+name: rust checks
+
+on: 
+  pull_request:
+    paths: 
+      - 'packages/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+  push:
+    branches:
+      - 'main'
+
+jobs:
+  clippy_check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v3
+      - name: Run Clippy
+        run: |
+          cargo clippy --workspace --all-targets --all-features
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v3
+      - name: Run tests
+        run: |
+          cargo test --workspace --all-features

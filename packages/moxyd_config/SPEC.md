@@ -21,7 +21,7 @@ The meaning of every option is defined in the root [`SPEC.md`](../../SPEC.md), s
 - No I/O. The text and the variables are arguments.
 
 ```
-moxyd_cli -> moxyd_config -> moxyd_proxy, moxyd_core, moxyd_storage, moxyd_image, moxyd_auth
+moxyd_cli -> moxyd_config -> moxyd_proxy, moxyd_core, moxyd_storage, moxyd_image, moxyd_auth, moxyd_sdk
 ```
 
 ## 1. API
@@ -30,6 +30,18 @@ moxyd_cli -> moxyd_config -> moxyd_proxy, moxyd_core, moxyd_storage, moxyd_image
 impl Config {
     /// `var` gives the value of a variable, usually from the environment.
     pub fn parse(text: &str, var: impl Fn(&str) -> Option<String>) -> Result<Self, Error>;
+
+    /// The same without the environment of the installation, for `for_sdk` and
+    /// `changes`: variables that `var` does not have get a placeholder.
+    pub fn parse_with_placeholders(text: &str, var: impl Fn(&str) -> Option<String>)
+        -> Result<(Self, Placeholders), Error>;
+
+    /// What the backend with this issuer needs, without its secret. Only places
+    /// for which it has a rule.
+    pub fn for_sdk(&self, issuer: &str, key_id: &str) -> Option<moxyd_sdk::Config>;
+
+    /// What changes for a running installation, see section 10. Empty if nothing.
+    pub fn changes(&self, new: &Config) -> Vec<Change>;
 }
 ```
 
@@ -50,7 +62,7 @@ pub struct Config {
 }
 ```
 
-This is the only public type of this crate, besides the error. It hides secrets in `Debug`.
+Besides the error, `Change` and `Placeholders`, this is the only public type of this crate. It hides secrets in `Debug`.
 
 `CoreConfig` is defined in the [spec of `moxyd_core`](../moxyd_core/SPEC.md), section 2, and `ProxyConfig` in the [spec of `moxyd_proxy`](../moxyd_proxy/SPEC.md), section 2. **No field in them means "inherited".**
 
@@ -93,6 +105,8 @@ tenants:
 - `never` and `private` are values like any other, so a tenant can use them to turn off what the bucket sets.
 - **`access: public` in a bucket makes every tenant public that does not say otherwise.** `moxyd config check` therefore prints the final access, TTL and `serve_orig` of every tenant, so that this can be seen before the start.
 
+**One default depends on another setting:** `files.unknown` is `allow` without `files.allow`, because then every type is wanted, and `deny` with it. This is safe, because files are always sent as `attachment` with `nosniff`.
+
 New settings follow the same rule: the order is decided and documented here, and the other crates get only the final value.
 
 ## 4. From text to `Config`
@@ -130,7 +144,7 @@ What a constructor checks (`Storage::new`, `Verifier::new`, `ImageProcessor::new
 
 - There is at least one. `files` or `images` is enabled.
 - `storage` names a storage that exists. `Storage::new` checks this too, but its message quotes the name, which can be the variable of a secret.
-- `max_size`, `max_pixels`, `ttl` and all timeouts are above 0. `max_age` may be 0.
+- `max_size`, `max_pixels`, `ttl`, `file_uploads`, `max_waiting_variants` and all timeouts are above 0. `max_age` may be 0.
 - Every bucket has a `public_url`, its own or the one of the server.
 - `Urls::new` of `moxyd_auth` accepts all `public_url`. This finds invalid ones and those that overlap.
 - `require_tenant` needs at least one tenant.
@@ -156,9 +170,9 @@ What a constructor checks (`Storage::new`, `Verifier::new`, `ImageProcessor::new
 
 **Not implemented yet**
 
-- Options that a version does not support are an error with exactly these words, never ignored: for example `session: true`.
+- Options that a version does not support are an error with exactly these words, never ignored: for example `session: true`, `delete` in `ops` and `max_lifetime.delete`.
 
-`files.allow` and the minimum of `limits.source_memory` are checked by `moxyd_core`.
+`files.allow` and the minimum of `limits.upload_memory` and `limits.source_memory` are checked by `moxyd_core`.
 
 ## 6. Errors
 
@@ -200,6 +214,9 @@ src/
   raw/         what the file looks like: every inherited field is an Option. Private
   resolve/     raw -> CoreConfig and ProxyConfig: inheritance, defaults
   check/       section 5
+  changes/     section 10
+  placeholders/ values for variables that are not set, and in which text they are
+  sdk/         `for_sdk`
 ```
 
 `raw` types never leave the crate. Only `resolve` decides what an absent field means, `check` looks at what is set.
@@ -216,6 +233,58 @@ src/
 - **Messages:** the reason stays when the value is hidden, no names of Rust types, the place of a syntax error once.
 - **Formats:** `"*"` alone, together with others, missing.
 
-## 10. Later
+## 10. Comparing two configs
+
+For `moxyd config diff`: what happens to objects, links and access if the new config replaces the old one.
+
+```rust
+pub struct Change { pub level: Level, pub effect: Effect, pub path: String, pub message: String }
+
+pub enum Level { Error, Warn }
+pub enum Effect { Data, Links, Access, Cost, Check }
+```
+
+**Two `Config` are compared, so after inheritance and defaults.** If a bucket becomes `access: public`, there is a change for every tenant that inherits it. A setting that is only written in another way, or in another order, is no change.
+
+- **`Error`:** something that works now stops working for sure, or it cannot be taken back.
+- **`Warn`:** it depends on the data or on how moxyd is used, more is possible than before, or it only costs work.
+
+| `Error` | |
+|---|---|
+| `Data`: objects can no longer be read | A bucket or tenant is gone. A renamed one is a removed and a new one |
+| | `parameter` added or removed: the value is part of the path |
+| | The storage of a bucket: another `path`, `prefix`, `endpoint` or S3 bucket. Another name for the same place is no change |
+| | `files` or `images` turned off |
+| | A key of `encryption` removed, or another key under the same id. `encryption` turned on without `allow_plaintext`: the files that are there are not encrypted |
+| | `ttl` new or shorter: older objects expire at once, and `gc` deletes them |
+| `Links`: URLs, sessions or uploads stop working | `public` to `private`, `serve_orig` turned off, a variant or one of its formats is gone, `public_url`, `cookie` |
+| | An issuer, one of its keys, a rule or an operation is gone. `any_param` turned off |
+| | `require_tenant` turned on. `session` turned off. An origin removed from `cors` |
+| `Access`: what was seen once cannot be taken back | `private` to `public`. `serve_orig` turned on in a public place: originals can contain GPS data |
+
+| `Warn` | |
+|---|---|
+| `Data` | `allow_plaintext` turned off while `encryption` stays: files that are not encrypted cannot be read |
+| `Links` | Smaller `max_size` or `max_pixels`, fewer types in `allow`, `unknown: deny`: some uploads may now be refused |
+| | Shorter `max_lifetime`: longer ones are 401 at once, also links and cookies that are already out. A warning, because it depends on what the backends use |
+| | `cors` with exact origins becomes `*`, which is without credentials: scripts can no longer send the cookie |
+| `Access` | `ttl` longer or removed: expired objects can be read again, if `gc` has not deleted them yet |
+| | `serve_orig` turned on in a private place, `cdn: revalidate`, `encryption: false` for new files |
+| | New issuers, keys, rules or operations, `any_param`, longer `max_lifetime`, new origins in `cors` |
+| `Cost` | Settings of a variant, also inherited `quality`: all its images are made again, and the old files stay |
+| `Check`: cannot be calculated | `pattern`: some values may no longer match |
+| | `listen`: the reverse proxy must change too |
+| | Smaller `max_job_memory`: large images can lose a format |
+| | The config for `moxyd_sdk` of a backend changes (`for_sdk` of both configs is compared): make it again |
+
+- Everything else, for example other limits, timeouts and credentials of a storage, is not reported: it changes speed and memory, but nothing for users.
+- **Rights are compared, not rules:** what an issuer may do in every place, from all of its rules together. Two rules can be written as one.
+- **Never a secret.** Keys are compared, but the message says only "another key under the same id".
+- Sorted by `level`, `effect` and `path`, errors first.
+- Both configs get the defaults of this version. A changed default in a new version of moxyd does not show here, it belongs into the release notes.
+
+Tests: one pair of configs for every entry of the table, in both directions. Equal configs in another order, with other names for the same storage, or with a default written out have no changes. A new setting without an entry here must break a test: every field of `CoreConfig` and `ProxyConfig` is taken apart without `..`.
+
+## 11. Later
 
 - Reloading without a restart.

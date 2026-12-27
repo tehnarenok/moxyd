@@ -32,11 +32,12 @@ pub fn token(command: TokenCommand) -> Result<()> {
             max_size,
             lifetime,
             url,
+            many,
             sign,
         } => {
             let context = Context::new(&sign)?;
             let path = context.upload_path(&area, media.into())?;
-            let token = context.write(area, media.into(), max_size, lifetime)?;
+            let token = context.write(area, media.into(), max_size, lifetime, many)?;
             match url {
                 true => Ok(format!("{}?token={token}", context.upload_url(&path)?)),
                 false => Ok(token),
@@ -92,7 +93,7 @@ impl Context {
                 None => self.allows_any(grant),
             };
             if !allowed {
-                return Err(self.not_allowed("read", &grant.bucket, &grant.scope));
+                return Err(self.not_allowed(Op::Read, &grant.bucket, &grant.scope));
             }
         }
         Ok(token)
@@ -104,6 +105,7 @@ impl Context {
         media: MediaType,
         max_size: Option<u64>,
         lifetime: Duration,
+        many: bool,
     ) -> Result<String> {
         let upload = Upload {
             bucket: area.bucket,
@@ -111,12 +113,22 @@ impl Context {
             media,
             max_size,
         };
-        let token = self.signer.write_token(&upload, lifetime, self.now)?;
+        let (op, token) = match many {
+            true => (
+                Op::WriteMany,
+                self.signer
+                    .reusable_write_token(&upload, lifetime, self.now)?,
+            ),
+            false => (
+                Op::Write,
+                self.signer.write_token(&upload, lifetime, self.now)?,
+            ),
+        };
 
         let access = self.verifier.write_token(&token, self.now)?;
         match target(&upload.bucket, &upload.scope) {
             Some(target) if access.allows(&target, media) => Ok(token),
-            _ => Err(self.not_allowed("write", &upload.bucket, &upload.scope)),
+            _ => Err(self.not_allowed(op, &upload.bucket, &upload.scope)),
         }
     }
 
@@ -152,7 +164,7 @@ impl Context {
             })?;
         match access.allowed() {
             true => Ok(signed),
-            false => Err(self.not_allowed("read", &area.bucket, &area.scope)),
+            false => Err(self.not_allowed(Op::ReadUrl, &area.bucket, &area.scope)),
         }
     }
 
@@ -250,7 +262,7 @@ impl Context {
         })
     }
 
-    fn not_allowed(&self, op: &str, bucket: &str, scope: &Scope) -> Error {
+    fn not_allowed(&self, op: Op, bucket: &str, scope: &Scope) -> Error {
         let area = match scope {
             Scope::NoTenant => bucket.into(),
             Scope::Any => format!("{bucket}/*"),
@@ -265,13 +277,17 @@ impl Context {
             None => ", `*` needs a rule with `any_param`",
         };
         Error::invalid(format!(
-            "the rules of the issuer `{}` do not allow to {op} `{area}`{hint}",
-            self.issuer.name
+            "the rules of the issuer `{}` do not allow `{}` for `{area}`{hint}",
+            self.issuer.name,
+            op.name()
         ))
     }
 }
 
-fn choose_key<'a>(issuers: &'a [Issuer], id: Option<&str>) -> Result<(&'a Issuer, &'a IssuerKey)> {
+pub fn choose_key<'a>(
+    issuers: &'a [Issuer],
+    id: Option<&str>,
+) -> Result<(&'a Issuer, &'a IssuerKey)> {
     let keys = || {
         issuers
             .iter()

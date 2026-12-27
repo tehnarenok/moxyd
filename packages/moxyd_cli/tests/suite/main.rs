@@ -2,7 +2,9 @@
 //! `SPEC.md`, section 9.
 
 mod config;
+mod diff;
 mod export;
+mod sdk;
 mod serve;
 mod support;
 mod telemetry;

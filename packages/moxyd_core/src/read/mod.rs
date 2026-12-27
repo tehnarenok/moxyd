@@ -21,7 +21,7 @@ use moxyd_types::ORIG_NAME;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-pub use self::choice::{Candidate, Choices, Wanted, format_name};
+pub use self::choice::{Candidate, Choices, Wanted};
 use crate::{
     Inner,
     access::GrantedBy,

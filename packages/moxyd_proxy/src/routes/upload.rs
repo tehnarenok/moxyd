@@ -1,15 +1,12 @@
-use axum::{
-    http::{
-        HeaderMap,
-        header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE},
-        request::Parts,
-    },
-    response::Response,
+use axum::http::{
+    HeaderMap,
+    header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE},
+    request::Parts,
 };
 use futures::TryStreamExt;
 use moxyd_auth::UploadPath;
 
-use super::collect_credentials;
+use super::{Answer, collect_credentials};
 use crate::{Shared, error::Refusal, request::Lent, response};
 
 pub async fn upload(
@@ -17,7 +14,7 @@ pub async fn upload(
     parts: &Parts,
     path: &UploadPath,
     body: Lent,
-) -> Result<Response, Refusal> {
+) -> Result<Answer, Refusal> {
     check_headers(&parts.headers)?;
     let credentials = collect_credentials(shared, parts)?;
     let size = parts
@@ -29,7 +26,10 @@ pub async fn upload(
         .core
         .upload(path, &credentials, size, body.map_err(Into::into))
         .await?;
-    response::uploaded(&shared.urls, &uploaded)
+    Ok(Answer {
+        response: response::uploaded(&shared.urls, &uploaded)?,
+        unread: uploaded.repeated,
+    })
 }
 
 /// The body is stored as it is, so it must be the file itself.

@@ -151,6 +151,23 @@ fn storage_not_reachable() {
 }
 
 #[test]
+fn wrong_encryption_key() {
+    let mut env = Env::new();
+    // Nothing is written by a check.
+    assert_eq!(env.run(&["config", "check", "--connect"]).code, 0);
+    assert!(files(&env.path("storage")).is_empty());
+    assert_eq!(env.serve().stop().0, 0);
+
+    env.set("MASTER_KEY", SECRETS[2].1);
+    let message = "encryption key 1 is not the one that was used in this storage";
+    let (code, output) = env.start().wait();
+    assert_eq!(code, 1, "{output}");
+    assert!(output.contains(message), "{output}");
+    let err = env.error(1, &["config", "check", "--connect"]);
+    assert!(err.contains(message), "{err}");
+}
+
+#[test]
 fn ping() {
     let port = free_port();
     let env = Env::with(&CONFIG.replace("127.0.0.1:0", &format!("0.0.0.0:{port}")));

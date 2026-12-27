@@ -42,6 +42,15 @@ impl SourceFormat {
 impl OutputFormat {
     pub const ALL: [Self; 3] = [Self::Jpeg, Self::Png, Self::Webp];
 
+    /// In the config, in URLs and file names, and after `image/` in a MIME type.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Jpeg => "jpeg",
+            Self::Png => "png",
+            Self::Webp => "webp",
+        }
+    }
+
     /// Used when neither the variant nor the bucket sets one. PNG has none.
     pub fn default_quality(self) -> Option<u8> {
         match self {

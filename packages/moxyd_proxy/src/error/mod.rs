@@ -125,6 +125,11 @@ impl From<moxyd_core::Error> for Refusal {
                 "the credentials do not allow this",
             ),
             Core::NotFound => Self::NOT_FOUND,
+            Core::AlreadyUsed => Self::new(
+                StatusCode::CONFLICT,
+                "already_used",
+                "the token was already used, ask for a new one",
+            ),
             Core::Timeout => Self::new(
                 StatusCode::REQUEST_TIMEOUT,
                 "timeout",

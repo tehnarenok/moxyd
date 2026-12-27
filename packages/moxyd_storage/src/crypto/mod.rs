@@ -33,6 +33,18 @@ const CHUNK_LEN: usize = 64 * 1024;
 const SEALED_CHUNK_LEN: usize = CHUNK_LEN + TAG_LEN;
 const KEY_INFO: &[u8] = b"moxyd/v1/file";
 
+/// Name, id and content of the file that tells whether a key is the right one.
+const CHECK_NAME: &str = "_key";
+const CHECK_ID: Uuid = Uuid::nil();
+const CHECK_CONTENT: &[u8] = b"moxyd";
+const CHECK_LEN: usize = HEADER_LEN + CHECK_CONTENT.len() + TAG_LEN;
+
+pub enum KeyCheck {
+    Fits,
+    /// Another process is writing the file, or crashed while it did.
+    Unfinished,
+}
+
 pub struct Keyring {
     active: Option<u32>,
     keys: HashMap<u32, SecretKey>,
@@ -76,6 +88,10 @@ impl Keyring {
         let key_id = self
             .active
             .ok_or_else(|| Error::InvalidConfig("no active encryption key".into()))?;
+        self.encryptor_with(key_id, id, file_name)
+    }
+
+    fn encryptor_with(&self, key_id: u32, id: Uuid, file_name: &str) -> Result<Encryptor> {
         let mut salt = [0; SALT_LEN];
         getrandom::fill(&mut salt).map_err(|err| Error::Backend(err.into()))?;
         let header = Header { key_id, salt };
@@ -86,6 +102,39 @@ impl Keyring {
             buf: BytesMut::new(),
             index: 0,
         })
+    }
+
+    pub fn ids(&self) -> impl Iterator<Item = u32> {
+        self.keys.keys().copied()
+    }
+
+    /// Content of a file that [`open_check`](Self::open_check) accepts.
+    pub fn new_check(&self, key_id: u32) -> Result<Bytes> {
+        let mut encryptor = self.encryptor_with(key_id, CHECK_ID, CHECK_NAME)?;
+        let mut file = BytesMut::from(encryptor.header());
+        let mut content = Bytes::from_static(CHECK_CONTENT);
+        while let Some(chunk) = encryptor.push(&mut content) {
+            file.extend_from_slice(&chunk);
+        }
+        file.extend_from_slice(&encryptor.finish());
+        Ok(file.freeze())
+    }
+
+    /// `Corrupted` if the file was made with another key.
+    pub fn open_check(&self, key_id: u32, file: &[u8]) -> Result<KeyCheck> {
+        if file.len() < CHECK_LEN {
+            return Ok(KeyCheck::Unfinished);
+        }
+        let (header, chunk) = file.split_at(HEADER_LEN);
+        let header = Header::parse(header)?;
+        if header.key_id != key_id {
+            return Err(Error::Corrupted("file of another key"));
+        }
+
+        let mut chunk = BytesMut::from(chunk);
+        self.cipher(&header, CHECK_ID, CHECK_NAME)?
+            .open(0, true, &mut chunk)?;
+        Ok(KeyCheck::Fits)
     }
 
     pub fn cipher(&self, header: &Header, id: Uuid, file_name: &str) -> Result<FileCipher> {

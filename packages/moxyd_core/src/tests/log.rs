@@ -1,10 +1,10 @@
 use std::{
     fmt,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use tracing::{
-    Event, Level, Metadata, Subscriber,
+    Dispatch, Event, Level, Metadata, Subscriber,
     field::{Field, Visit},
     span,
 };
@@ -16,6 +16,19 @@ type Values = Vec<(&'static str, String)>;
 /// Level and fields of every event of this crate.
 #[derive(Clone, Default)]
 struct Log(Arc<Mutex<Vec<(Level, Values)>>>);
+
+/// Becomes the subscriber of this thread until the guard is dropped.
+///
+/// With only one subscriber in the process, `tracing` asks the thread that comes
+/// first to an event whether it is wanted, and remembers the answer for all. That
+/// can be the thread of another test, which has none. A second one prevents it.
+fn listen() -> (Log, tracing::subscriber::DefaultGuard) {
+    static SECOND: OnceLock<Dispatch> = OnceLock::new();
+    SECOND.get_or_init(|| Dispatch::new(Log::default()));
+    let log = Log::default();
+    let guard = tracing::subscriber::set_default(log.clone());
+    (log, guard)
+}
 
 struct Fields(Values);
 
@@ -59,17 +72,15 @@ async fn the_log_names_the_image() {
         media: MediaType::Images,
         id: uuid::Uuid::now_v7(),
     };
-    let log = Log::default();
-    tracing::subscriber::with_default(log.clone(), || {
-        use moxyd_image::Error as Image;
+    use moxyd_image::Error as Image;
 
-        let store = &env.core.inner.store;
-        let err = store.image_failed(&object, Some("a.webp"), Image::Encode("broken".into()));
-        assert!(matches!(err, Error::Encode(_)));
-        // The client learns about these.
-        store.image_failed(&object, None, Image::Busy);
-        store.image_failed(&object, None, Image::TooLarge("reason".into()));
-    });
+    let (log, _guard) = listen();
+    let store = &env.core.inner.store;
+    let err = store.image_failed(&object, Some("a.webp"), Image::Encode("broken".into()));
+    assert!(matches!(err, Error::Encode(_)));
+    // The client learns about these.
+    store.image_failed(&object, None, Image::Busy);
+    store.image_failed(&object, None, Image::TooLarge("reason".into()));
 
     let events = log.0.lock().unwrap();
     let [(level, fields)] = &events[..] else {
@@ -95,8 +106,7 @@ async fn a_failed_variant_is_logged_once() {
         _ => Action::Pass,
     });
 
-    let log = Log::default();
-    let _guard = tracing::subscriber::set_default(log.clone());
+    let (log, _guard) = listen();
     let area = area(USER, MediaType::Images);
     env.upload(&area, png(50, 50)).await.unwrap();
     let events = log.0.lock().unwrap();
@@ -107,10 +117,8 @@ async fn a_failed_variant_is_logged_once() {
 /// must leave the log to its caller.
 #[test]
 fn a_failed_encoding_is_logged_with_its_object() {
-    let log = Log::default();
-    tracing::subscriber::with_default(log.clone(), || {
-        let _ = Error::from(moxyd_image::Error::Encode("broken".into()));
-    });
+    let (log, _guard) = listen();
+    let _ = Error::from(moxyd_image::Error::Encode("broken".into()));
     for (_, fields) in log.0.lock().unwrap().iter() {
         let has_object = fields.iter().any(|(name, _)| *name == "object");
         assert!(has_object, "{fields:?}");

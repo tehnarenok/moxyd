@@ -27,7 +27,11 @@ const CACHING: Caching = Caching {
     max_age: DAY,
 };
 const LIMITS: CoreLimits = CoreLimits {
+    upload_memory: 256 << 20,
     source_memory: 256 << 20,
+    file_uploads: 32,
+    variant_wait: Duration::from_secs(50),
+    max_waiting_variants: 1000,
     upload_idle_timeout: Duration::from_secs(30),
     image_upload_timeout: Duration::from_secs(300),
     image_storage_timeout: Duration::from_secs(60),
@@ -222,7 +226,7 @@ fn full_example() {
             no_tenant: true,
             tenants: vec!["users".into()],
             any_param: false,
-            ops: vec![Op::Read, Op::Write, Op::Delete],
+            ops: vec![Op::Read, Op::ReadUrl, Op::Write],
         }]
     );
 
@@ -287,7 +291,7 @@ fn minimal_example() {
         files: Some(Files {
             max_size: 100 << 20,
             allow: None,
-            unknown: Unknown::Deny,
+            unknown: Unknown::Allow,
         }),
         images: Some(Images {
             max_size: 20 << 20,
@@ -295,7 +299,7 @@ fn minimal_example() {
             variants: map([(
                 "preview",
                 Variant {
-                    mode: Mode::Lazy,
+                    mode: Mode::DefaultSync,
                     outputs: SourceFormat::ALL
                         .map(|source| (source, vec![output(&preview, OutputFormat::Jpeg, default)]))
                         .into(),
@@ -312,7 +316,10 @@ fn minimal_example() {
     assert_eq!(core.buckets, map([("family", bucket)]));
     assert_eq!(core.image_limits, Limits::default());
     assert_eq!(core.limits, LIMITS);
-    assert_eq!(core.issuers[0].allow[0].ops, [Op::Read, Op::Write]);
+    assert_eq!(
+        core.issuers[0].allow[0].ops,
+        [Op::Read, Op::ReadUrl, Op::Write]
+    );
     assert!(
         matches!(&core.storage.storages["main"], BackendConfig::Fs(fs) if fs.path == *"/data" && fs.prefix.is_none())
     );
@@ -880,6 +887,11 @@ fn checks() {
     let no_bucket = issuer("bucket: famly, no_tenant: true");
     let no_tenant = issuer("bucket: b, no_tenant: true, tenants: [t, usres, _default]");
 
+    let valid = issuer("bucket: b, no_tenant: true");
+    let delete = valid.replace("[read]", "[read, delete]");
+    // Also if it is the default.
+    let delete_lifetime = valid.replace("allow:", "max_lifetime: { delete: 5m }, allow:");
+
     // Settings of the bucket, the top level, and the path of the only problem.
     let cases: &[(&str, &str, &str, &str)] = &[
         // Names
@@ -1067,6 +1079,18 @@ fn checks() {
         // Issuers
         (
             files,
+            &delete,
+            "issuers.app.allow[0].ops[1]",
+            "not implemented yet",
+        ),
+        (
+            files,
+            &delete_lifetime,
+            "issuers.app.max_lifetime.delete",
+            "not implemented yet",
+        ),
+        (
+            files,
             &no_bucket,
             "issuers.app.allow[0].bucket",
             "there is no bucket `famly`",
@@ -1120,7 +1144,7 @@ fn checks() {
 #[test]
 fn top_level_options() {
     let top = "server: { listen: '[::1]:1', cookie: c, response_idle_timeout: 1s, shutdown_timeout: 2s }\n\
-               limits: { source_memory: 1KiB, upload_idle_timeout: 3s, image_upload_timeout: 4s, image_storage_timeout: 500ms }";
+               limits: { upload_memory: 2KiB, source_memory: 1KiB, file_uploads: 3, variant_wait: 6s, max_waiting_variants: 7, upload_idle_timeout: 3s, image_upload_timeout: 4s, image_storage_timeout: 500ms }";
     let Config { core, proxy } = parse(&bucket_with("files: { enabled: true }", top)).unwrap();
 
     assert_eq!(proxy.listen, "[::1]:1".parse().unwrap());
@@ -1130,7 +1154,11 @@ fn top_level_options() {
     assert_eq!(
         core.limits,
         CoreLimits {
+            upload_memory: 2048,
             source_memory: 1024,
+            file_uploads: 3,
+            variant_wait: Duration::from_secs(6),
+            max_waiting_variants: 7,
             upload_idle_timeout: Duration::from_secs(3),
             image_upload_timeout: Duration::from_secs(4),
             image_storage_timeout: Duration::from_millis(500),
@@ -1138,7 +1166,7 @@ fn top_level_options() {
     );
 
     let top = "server: { response_idle_timeout: 0s, shutdown_timeout: 0s }\n\
-               limits: { upload_idle_timeout: 0s, image_upload_timeout: 0s, image_storage_timeout: 0ms }\n\
+               limits: { upload_idle_timeout: 0s, image_upload_timeout: 0s, image_storage_timeout: 0ms, variant_wait: 0s, file_uploads: 0, max_waiting_variants: 0 }\n\
                image_processing: { queue_timeout: 0s }";
     assert_eq!(
         paths(&bucket_with("files: { enabled: true }", top)),
@@ -1148,9 +1176,28 @@ fn top_level_options() {
             "limits.upload_idle_timeout",
             "limits.image_upload_timeout",
             "limits.image_storage_timeout",
+            "limits.variant_wait",
             "image_processing.queue_timeout",
+            "limits.file_uploads",
+            "limits.max_waiting_variants",
         ]
     );
+}
+
+/// The default depends on `allow`.
+#[test]
+fn unknown_files() {
+    for (settings, expected) in [
+        ("", Unknown::Allow),
+        (", unknown: deny", Unknown::Deny),
+        (", allow: [pdf]", Unknown::Deny),
+        (", allow: [pdf], unknown: allow", Unknown::Allow),
+    ] {
+        let files = format!("files: {{ enabled: true{settings} }}");
+        let config = parse(&bucket_with(&files, "")).unwrap();
+        let files = config.core.buckets["b"].files.as_ref().unwrap();
+        assert_eq!(files.unknown, expected, "{settings}");
+    }
 }
 
 #[test]
@@ -1452,7 +1499,7 @@ fn hidden_values_have_a_reason() {
     for (text, problem) in [
         (
             rule("[raed]"),
-            "issuers.a.allow[0].ops[0]: invalid value, expected one of `read`, `write`, `delete`",
+            "issuers.a.allow[0].ops[0]: invalid value, expected one of `read`, `read_url`, `write`, `write_many`, `delete`",
         ),
         (
             rule("read"),

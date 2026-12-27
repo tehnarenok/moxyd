@@ -1,4 +1,5 @@
-//! `source_memory`: encoded images that are uploaded or read for a variant.
+//! `upload_memory` and `source_memory`: encoded images that are uploaded, and
+//! those that are read for a variant.
 
 use std::sync::Arc;
 
@@ -12,8 +13,8 @@ const UNIT: u64 = 1024;
 /// How the memory grows if the size is not known.
 const SEGMENT: usize = 256 * 1024;
 
-/// Nobody waits for it: uploads that hold a part and wait for more could never
-/// finish.
+/// Whoever holds a part of it never waits for more, otherwise several of them
+/// could wait for each other forever.
 #[derive(Clone, Debug)]
 pub struct Memory {
     semaphore: Arc<Semaphore>,
@@ -21,11 +22,12 @@ pub struct Memory {
 }
 
 impl Memory {
-    pub fn new(bytes: u64) -> Result<Self> {
+    /// `name` is the setting, for errors.
+    pub fn new(name: &str, bytes: u64) -> Result<Self> {
         let units = u32::try_from(bytes / UNIT)
             .ok()
             .filter(|&units| units as usize <= Semaphore::MAX_PERMITS)
-            .ok_or_else(|| Error::InvalidConfig("`source_memory` is too large".into()))?;
+            .ok_or_else(|| Error::InvalidConfig(format!("`{name}` is too large")))?;
         Ok(Self {
             semaphore: Arc::new(Semaphore::new(units as usize)),
             units,
@@ -37,12 +39,17 @@ impl Memory {
         bytes.div_ceil(UNIT) <= self.units.into()
     }
 
-    /// `TooLarge` if trying again could never help, otherwise `Busy`.
-    fn take(&self, bytes: u64) -> Result<OwnedSemaphorePermit> {
+    /// `TooLarge` if there can never be enough.
+    fn units(&self, bytes: u64) -> Result<u32> {
         if !self.can_hold(bytes) {
             return Err(Error::TooLarge);
         }
-        let units = u32::try_from(bytes.div_ceil(UNIT)).map_err(|_| Error::TooLarge)?;
+        u32::try_from(bytes.div_ceil(UNIT)).map_err(|_| Error::TooLarge)
+    }
+
+    /// `TooLarge` if trying again could never help, otherwise `Busy`.
+    fn take(&self, bytes: u64) -> Result<OwnedSemaphorePermit> {
+        let units = self.units(bytes)?;
         let semaphore = self.semaphore.clone();
         semaphore
             .try_acquire_many_owned(units)
@@ -68,7 +75,19 @@ impl Memory {
     /// Takes all of `size` at once if it is known.
     pub fn buffer(&self, size: Option<u64>) -> Result<Buffer> {
         let size = size.unwrap_or(0);
-        let permit = self.take(size)?;
+        self.buffer_with(self.take(size)?, size)
+    }
+
+    /// Waits until there is enough for all of `size`, first come, first served.
+    /// Only for callers that hold nothing of this memory.
+    pub async fn wait_for_buffer(&self, size: u64) -> Result<Buffer> {
+        let units = self.units(size)?;
+        // The semaphore is never closed.
+        let permit = self.semaphore.clone().acquire_many_owned(units).await;
+        self.buffer_with(permit.map_err(|_| Error::Busy)?, size)
+    }
+
+    fn buffer_with(&self, permit: OwnedSemaphorePermit, size: u64) -> Result<Buffer> {
         Ok(Buffer {
             memory: self.clone(),
             segments: vec![Vec::with_capacity(
@@ -161,7 +180,7 @@ mod tests {
 
     #[test]
     fn a_known_size_is_taken_at_once() {
-        let memory = Memory::new(100 * KIB).unwrap();
+        let memory = Memory::new("m", 100 * KIB).unwrap();
         let mut first = memory.buffer(Some(60 * KIB)).unwrap();
         assert!(matches!(memory.buffer(Some(41 * KIB)), Err(Error::Busy)));
         assert!(matches!(
@@ -181,10 +200,25 @@ mod tests {
         assert!(memory.is_free());
     }
 
+    #[tokio::test]
+    async fn waiting_for_a_known_size() {
+        let memory = Memory::new("m", 100 * KIB).unwrap();
+        let result = memory.wait_for_buffer(101 * KIB).await;
+        assert!(matches!(result, Err(Error::TooLarge)));
+        let first = memory.buffer(Some(60 * KIB)).unwrap();
+        let wait = memory.wait_for_buffer(41 * KIB);
+        let mut wait = std::pin::pin!(wait);
+        let short = std::time::Duration::from_millis(20);
+        assert!(tokio::time::timeout(short, &mut wait).await.is_err());
+        drop(first);
+        drop(wait.await.unwrap());
+        assert!(memory.is_free());
+    }
+
     #[test]
     fn an_unknown_size_grows() {
         let segment = SEGMENT as u64;
-        let memory = Memory::new(3 * segment).unwrap();
+        let memory = Memory::new("m", 3 * segment).unwrap();
         let mut buffer = memory.buffer(None).unwrap();
         let data: Vec<u8> = (0..SEGMENT * 2 + 1).map(|i| (i % 251) as u8).collect();
         for part in data.chunks(1000) {

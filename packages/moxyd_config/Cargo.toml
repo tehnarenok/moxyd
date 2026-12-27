@@ -5,12 +5,16 @@ edition = "2024"
 license.workspace = true
 
 [dependencies]
+base64 = "0.23.1"
 moxyd_auth = { path = "../moxyd_auth", features = ["serde"] }
 moxyd_core = { path = "../moxyd_core" }
 moxyd_image = { path = "../moxyd_image" }
 moxyd_proxy = { path = "../moxyd_proxy" }
+# Only its config.
+moxyd_sdk = { path = "../moxyd_sdk", default-features = false }
 moxyd_storage = { path = "../moxyd_storage" }
 moxyd_types = { path = "../moxyd_types", features = ["serde"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_path_to_error = "0.1.20"
+sha2 = "0.11.3"
 yaml_serde = "0.10.7"

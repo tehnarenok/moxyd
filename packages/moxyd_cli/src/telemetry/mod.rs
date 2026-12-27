@@ -9,7 +9,7 @@ use std::{
 
 use tokio::{sync::oneshot, time::timeout};
 use tracing_subscriber::EnvFilter;
-use tracing_utils::InitBuilder;
+use tracing_utils::{InitBuilder, JsonFormatter};
 
 use crate::error::{Error, Result};
 
@@ -30,7 +30,10 @@ pub struct Telemetry {
 impl Telemetry {
     /// Needs the Tokio runtime.
     pub fn start() -> Result<Self> {
-        let mut builder = InitBuilder::new().with_otel_tracer_name(SERVICE_NAME.into());
+        let mut builder = InitBuilder::new()
+            .with_otel_tracer_name(SERVICE_NAME.into())
+            // The line of a request has its method and path already.
+            .with_json_logs_formater(JsonFormatter::new().with_none_tracing());
         // Both would win over the variables.
         if !is_set("OTEL_SERVICE_NAME") {
             builder = builder.with_otel_service_name(SERVICE_NAME.into());

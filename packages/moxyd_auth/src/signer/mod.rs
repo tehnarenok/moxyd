@@ -1,13 +1,14 @@
 use std::time::{Duration, SystemTime};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use moxyd_types::ObjectId;
 
 use crate::{
     access::{Deletion, Grant, Upload, validate_area, validate_exact_area},
     error::{Error, Result},
     keys::{DAY_SECS, DerivedKey, KEY_ID_RULE, Purpose, Secret, UnixDay, is_key_id, unix_secs},
-    token::{self, Payload},
-    url::{ObjectUrl, SignedParams},
+    token::{self, Once, Payload},
+    url::{Form, ObjectUrl, SignedParams, signed_exists, signed_text, validate_object},
 };
 
 /// Browsers limit a cookie to 4096 bytes, with its name and attributes.
@@ -88,9 +89,32 @@ impl Signer {
         Ok(token)
     }
 
+    /// For one upload. Repeating the request with the same token gives the same
+    /// answer and stores nothing again. The issuer needs `Op::Write`.
     pub fn write_token(
         &self,
         upload: &Upload,
+        lifetime: Duration,
+        now: SystemTime,
+    ) -> Result<String> {
+        self.any_write_token(upload, Some(Once::generate()?), lifetime, now)
+    }
+
+    /// For any number of uploads until it expires, for scripts and imports. The
+    /// issuer needs `Op::WriteMany`.
+    pub fn reusable_write_token(
+        &self,
+        upload: &Upload,
+        lifetime: Duration,
+        now: SystemTime,
+    ) -> Result<String> {
+        self.any_write_token(upload, None, lifetime, now)
+    }
+
+    fn any_write_token(
+        &self,
+        upload: &Upload,
+        once: Option<Once>,
         lifetime: Duration,
         now: SystemTime,
     ) -> Result<String> {
@@ -98,7 +122,7 @@ impl Signer {
         if upload.max_size == Some(0) {
             return Err(Error::InvalidRequest("`max_size` is 0"));
         }
-        self.token(&Payload::Write(upload.clone()), lifetime, now)
+        self.token(&Payload::Write(upload.clone(), once), lifetime, now)
     }
 
     pub fn delete_token(
@@ -125,19 +149,48 @@ impl Signer {
 
         let (iat, exp) = (issued_at.to_string(), expires_at.to_string());
         let key = self.derived(day(issued_at)?, Purpose::Url)?;
-        let message = url
-            .path()
-            .canonical(url.is_template(), &self.key_id, &iat, &exp);
+        let name = url.path().signed_name(url.is_template());
+        let message = signed_text(url.object(), name, &self.key_id, &iat, &exp);
         let sig = URL_SAFE_NO_PAD.encode(key.sign(message.as_bytes()));
 
         let params = SignedParams {
-            all_variants: url.is_template(),
+            form: match url.is_template() {
+                true => Form::Variants,
+                false => Form::Name,
+            },
             key: &self.key_id,
             iat: &iat,
             exp: &exp,
             sig: &sig,
         };
         Ok(format!("{}?{params}", url.as_str()))
+    }
+
+    /// Query parameters for asking whether an object exists, to be added to a URL
+    /// without a name after a `?`. They give no access to the content.
+    ///
+    /// Not rounded, because nobody caches the answer.
+    pub fn sign_exists(
+        &self,
+        object: &ObjectId,
+        lifetime: Duration,
+        now: SystemTime,
+    ) -> Result<String> {
+        validate_object(object)?;
+        let issued_at = unix_secs(now);
+        let expires_at = expiry(issued_at, lifetime)?;
+
+        let (iat, exp) = (issued_at.to_string(), expires_at.to_string());
+        let key = self.derived(day(issued_at)?, Purpose::Url)?;
+        let message = signed_exists(object, &self.key_id, &iat, &exp);
+        let params = SignedParams {
+            form: Form::Exists,
+            key: &self.key_id,
+            iat: &iat,
+            exp: &exp,
+            sig: &URL_SAFE_NO_PAD.encode(key.sign(message.as_bytes())),
+        };
+        Ok(params.to_string())
     }
 
     fn token(&self, payload: &Payload, lifetime: Duration, now: SystemTime) -> Result<String> {

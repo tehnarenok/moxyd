@@ -109,11 +109,15 @@ fn config(dir: &TempDir) -> CoreConfig {
                 no_tenant: true,
                 tenants: vec![],
                 any_param: false,
-                ops: vec![Operation::Write],
+                ops: vec![Operation::WriteMany],
             }],
         }],
         limits: CoreLimits {
+            upload_memory: SOURCE_MEMORY,
             source_memory: SOURCE_MEMORY,
+            file_uploads: 32,
+            variant_wait: Duration::from_secs(50),
+            max_waiting_variants: 1000,
             upload_idle_timeout: Duration::from_secs(30),
             image_upload_timeout: Duration::from_secs(300),
             image_storage_timeout: Duration::from_secs(60),
@@ -151,7 +155,7 @@ async fn upload(core: &Core, photo: &'static [u8], announced: bool) -> Result<()
     };
     let token = Signer::new("app", secret())
         .unwrap()
-        .write_token(
+        .reusable_write_token(
             &Upload {
                 bucket: "photos".into(),
                 scope: Scope::NoTenant,

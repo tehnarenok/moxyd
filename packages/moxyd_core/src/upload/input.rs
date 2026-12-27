@@ -8,6 +8,7 @@ use futures::{
 use sha2::{Digest, Sha256, digest::Output};
 use tokio::time::timeout;
 
+use super::Unread;
 use crate::error::{BoxError, Error, Result};
 
 /// The body of a client, with its limits. Counts and hashes on the way.
@@ -31,6 +32,13 @@ impl Input {
             max_size,
             size: 0,
             hash: Sha256::new(),
+        }
+    }
+
+    pub fn limits(&self) -> Unread {
+        Unread {
+            max_size: self.max_size,
+            idle_timeout: self.idle_timeout,
         }
     }
 

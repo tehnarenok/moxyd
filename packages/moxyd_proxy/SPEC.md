@@ -107,9 +107,12 @@ As in `CoreConfig`, nothing means "inherited". `Proxy::new` creates `Urls` of `m
 - `Content-Type` is ignored. A `multipart/form-data` body would be stored as it is, so it is refused with 415 and a message that says to send the file itself.
 - `Content-Encoding` other than `identity` is 415.
 - The body is passed on as a stream. axum's own body limit is turned off, the limits are in `moxyd_core`.
-- If `Core` refuses, the rest of the body is read and dropped for at most `REFUSED_BODY_TIMEOUT` (2 seconds). Otherwise browsers report a broken connection instead of the status.
+- **An answer before the end of the body** is sent at once. A task then reads the rest of the body and drops it, because the connection stays open only as long as somebody reads. Otherwise a client that is still sending gets a broken connection instead of the answer.
+  - Refused: for at most `REFUSED_BODY_TIMEOUT` (2 seconds).
+  - An answer of an earlier upload (200): to the end, because a browser looks at it only then. With the limits of an upload, `upload_idle_timeout` between two parts and `max_size` in total (`Uploaded::repeated`).
+  - With `Expect: 100-continue`, if nothing was asked for: nothing is read.
 
-Success is `201`, `Cache-Control: no-store` and the JSON of the root spec. URLs in it are built with `Urls::build`.
+Success is `201`, or `200` if it is the answer of an earlier upload with the same token. The body is then not used. Both have `Cache-Control: no-store` and the JSON of the root spec. URLs in it are built with `Urls::build`.
 
 ## 5. Reading
 
@@ -159,6 +162,7 @@ Written by hand instead of with `tower-http`, whose layer has one configuration 
 | `Forbidden` | 403 | `forbidden` |
 | `NotFound` | 404 | `not_found` |
 | `Timeout` | 408 | `timeout` |
+| `AlreadyUsed` | 409 | `already_used` |
 | `TooLarge` | 413 | `too_large` |
 | `TypeNotAllowed` | 415 | `type_not_allowed` |
 | `RangeNotSatisfiable` | 416 | `range_not_satisfiable` |

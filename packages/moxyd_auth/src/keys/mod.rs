@@ -47,7 +47,8 @@ impl Secret {
         DerivedKey::from_day_key(&self.day_key(day), day, purpose)
     }
 
-    pub(crate) fn is_same(&self, other: &Self) -> bool {
+    /// For comparing two configs, not for checking what somebody has sent.
+    pub fn is_same(&self, other: &Self) -> bool {
         self.0 == other.0
     }
 

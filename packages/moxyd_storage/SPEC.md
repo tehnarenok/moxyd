@@ -87,8 +87,11 @@ Whether a tenant exists in config, and whether it needs a value, is checked by t
 impl Storage {
     pub fn new(config: StorageConfig) -> Result<Self>;
 
-    /// Fails if a storage cannot be reached. Call it at startup.
+    /// Fails if a storage cannot be reached, or if a key is not the right one.
+    /// Writes nothing.
     pub async fn check(&self) -> Result<()>;
+    /// The same for the start of a server: also remembers new keys.
+    pub async fn prepare(&self) -> Result<()>;
 
     /// Returns the plaintext size.
     pub async fn write<S>(&self, key: &ObjectKey, body: S) -> Result<u64>
@@ -98,12 +101,21 @@ impl Storage {
     /// `..` reads everything.
     pub async fn read(&self, key: &ObjectKey, range: impl RangeBounds<u64>) -> Result<ReadObject>;
 
+    /// Which object has used a write token that works once.
+    pub async fn token_use(&self, bucket: &str, token: &TokenName) -> Result<TokenUse>;
+    /// Marks it as used by this object. `false` if it was used before.
+    pub async fn use_token(&self, object: &ObjectId, token: &TokenName) -> Result<bool>;
+
     /// Deletes the whole upload with all its parts.
     pub async fn delete(&self, object: &ObjectId) -> Result<()>;
 
     /// Every object of a bucket, or of one tenant in it.
     pub fn objects(&self, bucket: &str, tenant: Option<&str>) -> Result<BoxStream<'static, Result<ObjectId>>>;
 }
+
+pub struct TokenName { pub day: u64, pub hash: [u8; 32] }   // unix day of expiry, SHA-256
+
+pub enum TokenUse { Unused, Unknown, By(Uuid) }
 
 pub struct ReadObject {
     pub size: u64,                // full plaintext size
@@ -117,6 +129,9 @@ pub struct ReadObject {
 ### check
 
 - Lists one entry under the prefix of every configured storage. It finds a wrong S3 bucket, which `read` reports only as `NotFound`.
+- For every storage with an encrypted bucket and every key in the config: opens `<prefix>/moxyd_keys/<id>`, see the root spec, section 8. If the key does not fit: `WrongEncryptionKey`.
+- **`prepare`** also writes these files if they are missing. **Only if they do not exist yet**, so several replicas can start at once: the file is read again after writing, and who was slower checks its key against the one of the winner.
+- An incomplete file means that another process is writing it, or crashed while it did. Both look at it again for a second. After that `prepare` replaces it, and `check` treats it like a missing one.
 - Takes at most 15 seconds, including retries.
 
 ### write
@@ -147,6 +162,16 @@ pub struct ReadObject {
 - On the filesystem, a folder that cannot be read is an error in the stream, and the other folders follow. On S3 the first error is the end.
 - A stream, so the size of the bucket does not matter for memory. In no particular order.
 - A missing S3 bucket can look like an empty one, so call `check` before.
+
+### token_use, use_token
+
+- A used token is the file `<prefix>/moxyd_used/<unix day of expiry>/<SHA-256 in hex>` in the storage of the bucket. Its content is the id of the object, not encrypted: ids are in the paths anyway.
+- `Unknown` is a file without a valid id: the token is used, but nobody knows by what.
+- `objects` does not see these files. Days that are over can be removed: later by `gc`, on S3 also by a lifecycle rule for `moxyd_used/`.
+
+### Files that must not exist yet
+
+Used for `moxyd_keys` and for used tokens. Of several writes at once, also from other processes, only one may win. On S3 this is `If-None-Match: *`. **On the filesystem these files are written without `atomic_write_dir`:** the final rename would replace a file that is there, and with 50 attempts at once up to all 50 had won. The price is that a file is empty for a moment, and stays so after a crash. Every reader has to expect that.
 
 ## 4. Encryption
 
@@ -208,9 +233,9 @@ pub struct BucketConfig {
 
 - **S3**: `region` is optional, `us-east-1` by default. AWS environment variables and profiles are ignored: only the config decides where data goes.
 - **S3**: requests have a time limit per attempt, with up to 4 attempts: 10 seconds for `stat`, 60 seconds for any other call. A silent server fails a read after about 45 seconds and a write after about 4 minutes.
-- **S3**: multipart upload with 8 MiB parts. If a write is cancelled rather than failed, for example because the client disconnected, an incomplete multipart upload may remain. A bucket lifecycle rule must clean these up.
+- **S3**: multipart upload with 5 MiB parts, the smallest that S3 allows, because every write holds one in memory. A file can have up to about 48 GiB. If a write is cancelled rather than failed, for example because the client disconnected, an incomplete multipart upload may remain. A bucket lifecycle rule must clean these up.
 - **Filesystem**: the root folder must exist and its path must be valid UTF-8. It is never created, so that a typo or a disk that is not mounted stops startup.
-- **Filesystem**: `atomic_write_dir` is always set to `moxyd_tmp` inside the storage root, so it is on the same volume. Cancelled writes may leave temporary files there; `gc` removes them.
+- **Filesystem**: objects are always written with `atomic_write_dir` set to `moxyd_tmp` inside the storage root, so it is on the same volume. Cancelled writes may leave temporary files there; `gc` removes them.
 - Transient errors are retried by OpenDAL's retry layer.
 
 ## 6. Errors
@@ -218,6 +243,7 @@ pub struct BucketConfig {
 | Error | Meaning |
 |---|---|
 | `InvalidConfig` | `Storage::new` got an invalid config |
+| `WrongEncryptionKey { storage, key_id }` | `check`: this storage was used with another key under this id |
 | `Unavailable { storage }` | `check` could not reach this storage |
 | `InvalidKey` | A field of the key failed validation |
 | `UnknownBucket` | Bucket is not in the config |
@@ -231,7 +257,7 @@ pub struct BucketConfig {
 | `Body` | The caller's input stream failed |
 | `Backend` | Any other storage error |
 
-A wrong master key under a known id cannot be told apart from damage and is reported as `Corrupted`.
+When a file is read, a wrong master key under a known id cannot be told apart from damage and is reported as `Corrupted`. `check` finds it before.
 
 ## 7. Tests
 
@@ -242,6 +268,8 @@ A wrong master key under a known id cannot be told apart from damage and is repo
 - **Format stability:** a stored encrypted sample with a fixed key must always decrypt.
 - **Failed input stream:** nothing is visible afterwards.
 - **Wrong storage:** a missing root folder is rejected and not created; `check` fails for an unknown S3 bucket; a server that never answers gives an error in time.
+- **Wrong key:** another key under the same id, a new id, a storage from before there were such files, many starts at once with the same and with different keys, an unfinished file. `check` never writes.
+- **Used tokens:** 50 at once have one winner, files without a valid id, another bucket of the same storage.
 - **File replaced during a read:** the read starts over and returns the new version.
 - **Objects:** all of a bucket or a tenant, without unfinished uploads and foreign files.
 - **Delete:** all parts are gone, a repeat succeeds, neighbouring objects are untouched.

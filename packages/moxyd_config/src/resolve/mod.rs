@@ -23,7 +23,12 @@ const COOKIE: &str = "moxyd_token";
 const RESPONSE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 
+const UPLOAD_MEMORY: u64 = 256 << 20;
 const SOURCE_MEMORY: u64 = 256 << 20;
+const FILE_UPLOADS: usize = 32;
+/// Below the 60 seconds after which nginx gives up.
+const VARIANT_WAIT: Duration = Duration::from_secs(50);
+const MAX_WAITING_VARIANTS: usize = 1000;
 const UPLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const IMAGE_UPLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 const IMAGE_STORAGE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -36,7 +41,6 @@ const ACCESS: raw::Access = raw::Access::Private;
 const CDN: raw::Cdn = raw::Cdn::None;
 const MAX_AGE: Duration = Duration::from_secs(86_400);
 const TTL: raw::Ttl = raw::Ttl::Never;
-const UNKNOWN: raw::Unknown = raw::Unknown::Deny;
 const SERVE_ORIG: bool = false;
 
 pub fn resolve(raw: raw::Config) -> Config {
@@ -45,6 +49,7 @@ pub fn resolve(raw: raw::Config) -> Config {
         storages,
         encryption,
         issuers,
+        delete_lifetimes: _,
         image_processing,
         limits,
         buckets,
@@ -76,7 +81,11 @@ pub fn resolve(raw: raw::Config) -> Config {
             image_limits: image_processing,
             issuers: issuers.0,
             limits: CoreLimits {
+                upload_memory: limits.upload_memory.unwrap_or(UPLOAD_MEMORY),
                 source_memory: limits.source_memory.unwrap_or(SOURCE_MEMORY),
+                file_uploads: limits.file_uploads.unwrap_or(FILE_UPLOADS),
+                variant_wait: limits.variant_wait.unwrap_or(VARIANT_WAIT),
+                max_waiting_variants: limits.max_waiting_variants.unwrap_or(MAX_WAITING_VARIANTS),
                 upload_idle_timeout: limits.upload_idle_timeout.unwrap_or(UPLOAD_IDLE_TIMEOUT),
                 image_upload_timeout: limits.image_upload_timeout.unwrap_or(IMAGE_UPLOAD_TIMEOUT),
                 image_storage_timeout: limits
@@ -192,10 +201,15 @@ fn parameter(parameter: &raw::Parameter) -> Parameter {
 }
 
 fn files(files: raw::Files) -> moxyd_core::Files {
+    // Without `allow` every type is wanted, also those that are not recognised.
+    let unknown = files.unknown.unwrap_or(match files.allow {
+        None => raw::Unknown::Allow,
+        Some(_) => raw::Unknown::Deny,
+    });
     moxyd_core::Files {
         max_size: files.max_size.unwrap_or(MAX_FILE_SIZE),
         allow: files.allow,
-        unknown: match files.unknown.unwrap_or(UNKNOWN) {
+        unknown: match unknown {
             raw::Unknown::Deny => moxyd_core::Unknown::Deny,
             raw::Unknown::Allow => moxyd_core::Unknown::Allow,
         },

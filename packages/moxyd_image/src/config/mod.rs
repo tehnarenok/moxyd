@@ -52,7 +52,7 @@ impl Default for Limits {
 
 impl Limits {
     /// The effective limit of one image.
-    pub(crate) fn job_memory(&self) -> u64 {
+    pub fn job_memory(&self) -> u64 {
         self.max_job_memory.unwrap_or(self.max_memory / 2)
     }
 }

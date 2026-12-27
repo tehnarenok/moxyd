@@ -68,7 +68,7 @@ async fn prepare(args: &ConfigArgs, telemetry: &mut Option<Telemetry>) -> Result
     *telemetry = Some(Telemetry::start()?);
 
     let core = Core::new(config.core)?;
-    core.check().await?;
+    core.prepare().await?;
 
     let listen = config.proxy.listen;
     let buckets = config.proxy.buckets.len();

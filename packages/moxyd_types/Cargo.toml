@@ -7,12 +7,15 @@ license.workspace = true
 [features]
 # Sizes and durations in the config.
 serde = ["dep:serde"]
+# `Parameter`. Not everybody needs regular expressions.
+pattern = ["dep:regex"]
 
 [dependencies]
+regex = { version = "1.13.2", optional = true }
 serde = { version = "1.0.229", optional = true }
 uuid = "1.29.0"
 
 [dev-dependencies]
-# Turns the feature on for tests, otherwise those of `units` would be skipped.
-moxyd_types = { path = ".", features = ["serde"] }
+# Turns the feature on for tests, otherwise some would be skipped.
+moxyd_types = { path = ".", features = ["pattern", "serde"] }
 serde_json = "1.0.157"

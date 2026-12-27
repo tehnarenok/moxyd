@@ -12,13 +12,13 @@ fn config() -> Value {
     json!({
         "backend": {
             "keys": [{ "id": "backend-1", "secret": SECRET }],
-            "max_lifetime": { "read": "12h", "url": "2d" },
+            "max_lifetime": { "read": "12h", "read_url": "2d" },
             "allow": [{
                 "bucket": "my-bucket",
                 "no_tenant": true,
                 "tenants": ["users"],
                 "any_param": true,
-                "ops": ["read", "write", "delete"]
+                "ops": ["read", "read_url", "write", "write_many", "delete"]
             }]
         },
         "other": {
@@ -42,7 +42,7 @@ fn documented_shape() {
         backend.max_lifetime,
         MaxLifetime {
             read: Duration::from_secs(12 * 3600),
-            url: Duration::from_secs(2 * 86_400),
+            read_url: Duration::from_secs(2 * 86_400),
             ..Default::default()
         }
     );
@@ -50,7 +50,10 @@ fn documented_shape() {
     assert!(rule.no_tenant);
     assert_eq!(rule.tenants, ["users"]);
     assert!(rule.any_param);
-    assert_eq!(rule.ops, [Op::Read, Op::Write, Op::Delete]);
+    assert_eq!(
+        rule.ops,
+        [Op::Read, Op::ReadUrl, Op::Write, Op::WriteMany, Op::Delete]
+    );
 
     assert_eq!(other.max_lifetime, MaxLifetime::default());
     assert!(!other.allow[0].any_param);
@@ -88,12 +91,15 @@ fn no_tenant_or_tenants() {
 
 #[test]
 fn unknown_fields_and_values() {
-    let breakers: [fn(&mut Value); 9] = [
+    let breakers: [fn(&mut Value); 11] = [
         |c| c["typo"] = json!(1),
         |c| c["keys"][0]["typo"] = json!(1),
         |c| c["max_lifetime"]["typo"] = json!("1h"),
         |c| c["allow"][0]["typo"] = json!(1),
         |c| c["allow"][0]["ops"] = json!(["list"]),
+        |c| c["allow"][0]["ops"] = json!(["readurl"]),
+        // The name before there was `read_url`.
+        |c| c["max_lifetime"]["url"] = json!("1h"),
         |c| c["max_lifetime"]["read"] = json!("1 week"),
         |c| c["max_lifetime"]["read"] = json!(3600),
         |c| _ = c.as_object_mut().unwrap().remove("allow"),

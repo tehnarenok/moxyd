@@ -1,9 +1,12 @@
-use std::sync::Arc;
+use std::{
+    collections::HashSet,
+    sync::{Arc, Mutex, PoisonError},
+};
 
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt, future::join, stream};
 use moxyd_image::{ImageInfo, Job, Processed, probe};
-use moxyd_storage::{BoxError, ObjectId, Part};
+use moxyd_storage::{BoxError, ObjectId, Part, TokenName};
 use tokio::time::timeout;
 
 use super::{Input, MediaInfo, Uploaded, UploadedVariant};
@@ -11,18 +14,35 @@ use crate::{
     Inner,
     access::ImageRules,
     error::{Error, Result},
+    generate::Generation,
     meta::Meta,
-    read::{Candidate, key},
+    read::{Candidate, Choices, key},
     types,
 };
+
+/// A variant that is made at the upload.
+struct Made {
+    choices: Arc<Choices>,
+    candidate: Arc<Candidate>,
+}
+
+/// What became of the variants.
+#[derive(Default)]
+struct Outcome {
+    /// Names of files.
+    stored: HashSet<String>,
+    /// Whether some are missing only because there was too much to do.
+    was_busy: bool,
+}
 
 impl Inner {
     /// Nothing is stored before the image is checked.
     pub(super) async fn upload_image(
-        &self,
+        self: &Arc<Self>,
         object: ObjectId,
         images: &ImageRules,
         serves_orig: bool,
+        token: Option<&TokenName>,
         size: Option<u64>,
         mut input: Input,
     ) -> Result<Uploaded> {
@@ -43,17 +63,26 @@ impl Inner {
         let made: Vec<_> = images
             .variants
             .values()
-            .flat_map(|choices| choices.at_upload(&source, &self.processor))
+            .flat_map(|choices| {
+                let candidates = choices.at_upload(&source, &self.processor);
+                candidates.into_iter().map(|candidate| Made {
+                    choices: choices.clone(),
+                    candidate,
+                })
+            })
             .collect();
+        let outcome = Mutex::new(Outcome::default());
         let processed = self
-            .process(&object, &data, images.max_pixels, &made)
+            .process(&object, &data, images.max_pixels, &made, &outcome)
             .await?;
 
         let meta = Meta::new(&object, content_type, size, hash, source.into());
-        if let Err(err) = self
-            .store_image(&object, data, processed, &made, &meta)
-            .await
-        {
+        let stored = async {
+            self.store_image(&object, data, processed, &made, &outcome)
+                .await?;
+            self.finish(&object, &meta, token).await
+        };
+        if let Err(err) = stored.await {
             let clean_up = async {
                 self.store.clean_up(&object).await;
                 Ok(())
@@ -64,6 +93,8 @@ impl Inner {
                 .await;
             return Err(err);
         }
+        let outcome = outcome.into_inner().unwrap_or_else(PoisonError::into_inner);
+        self.make_missing(&object, images, made, meta, &outcome);
 
         Ok(Uploaded {
             object,
@@ -75,11 +106,39 @@ impl Inner {
                 height: source.height,
                 variants: self.list_variants(images, &source),
             },
+            repeated: None,
         })
     }
 
+    /// Variants that were left out because there was too much to do. They read the
+    /// original from the storage again, so nothing is held while they wait.
+    fn make_missing(
+        self: &Arc<Self>,
+        object: &ObjectId,
+        images: &ImageRules,
+        made: Vec<Made>,
+        meta: Meta,
+        outcome: &Outcome,
+    ) {
+        if !outcome.was_busy {
+            return;
+        }
+        let meta = Arc::new(meta);
+        for Made { choices, candidate } in made {
+            if !outcome.stored.contains(&candidate.file) {
+                self.generate_later(Generation {
+                    object: object.clone(),
+                    candidate,
+                    choices,
+                    max_pixels: images.max_pixels,
+                    meta: Some(meta.clone()),
+                });
+            }
+        }
+    }
+
     async fn collect(&self, size: Option<u64>, input: &mut Input) -> Result<Bytes> {
-        let mut buffer = self.memory.buffer(size)?;
+        let mut buffer = self.upload_memory.buffer(size)?;
         while let Some(bytes) = input.next().await? {
             buffer.push(&bytes)?;
         }
@@ -93,7 +152,8 @@ impl Inner {
         object: &ObjectId,
         data: &Bytes,
         max_pixels: u64,
-        made: &[Arc<Candidate>],
+        made: &[Made],
+        outcome: &Mutex<Outcome>,
     ) -> Result<Option<Processed>> {
         if made.is_empty() {
             return Ok(None);
@@ -101,7 +161,7 @@ impl Inner {
         let job = Job {
             outputs: made
                 .iter()
-                .map(|candidate| candidate.output.clone())
+                .map(|made| made.candidate.output.clone())
                 .collect(),
             max_pixels,
         };
@@ -115,6 +175,10 @@ impl Inner {
                 moxyd_image::Error::InvalidImage(_) | moxyd_image::Error::UnsupportedFormat => {
                     Err(err.into())
                 }
+                moxyd_image::Error::Busy => {
+                    lock(outcome).was_busy = true;
+                    Ok(None)
+                }
                 err => {
                     let error = &err as &dyn std::error::Error;
                     tracing::warn!(?object, error, "an upload goes on without its variants");
@@ -124,14 +188,14 @@ impl Inner {
         }
     }
 
-    /// `_orig` and the variants at once, then `_meta`.
+    /// `_orig` and the variants at once.
     async fn store_image(
         &self,
         object: &ObjectId,
         data: Bytes,
         processed: Option<Processed>,
-        made: &[Arc<Candidate>],
-        meta: &Meta,
+        made: &[Made],
+        outcome: &Mutex<Outcome>,
     ) -> Result<()> {
         let orig = self.write_part(object, Part::Orig, vec![data]);
         let variants = async {
@@ -143,36 +207,39 @@ impl Inner {
             processed
                 .images
                 .for_each_concurrent(None, |image| async {
-                    if let Err(err) = self.write_variant(object, made, image).await
-                        && !err.is_logged()
-                    {
-                        let error = &err as &dyn std::error::Error;
-                        tracing::warn!(?object, error, "a variant was not stored");
+                    match self.write_variant(object, made, image).await {
+                        Ok(file) => {
+                            lock(outcome).stored.insert(file);
+                        }
+                        Err(Error::Busy) => lock(outcome).was_busy = true,
+                        Err(err) if err.is_logged() => {}
+                        Err(err) => {
+                            let error = &err as &dyn std::error::Error;
+                            tracing::warn!(?object, error, "a variant was not stored");
+                        }
                     }
                 })
                 .await;
         };
         let (orig, ()) = join(orig, variants).await;
-        orig?;
-
-        let key = key(object, Part::Meta);
-        self.store
-            .in_time(&key, self.write_meta(object, meta))
-            .await
+        orig
     }
 
+    /// Returns the name of the file.
     async fn write_variant(
         &self,
         object: &ObjectId,
-        made: &[Arc<Candidate>],
+        made: &[Made],
         image: moxyd_image::Result<moxyd_image::ProcessedImage>,
-    ) -> Result<()> {
+    ) -> Result<String> {
         // The error does not say which one it was.
         let image = image.map_err(|err| self.store.image_failed(object, None, err))?;
-        let file = made[image.index].file.clone();
+        let file = made[image.index].candidate.file.clone();
         let chunks = image.body.try_collect().await;
         let chunks = chunks.map_err(|err| self.store.image_failed(object, Some(&file), err))?;
-        self.write_part(object, Part::Variant(file), chunks).await
+        self.write_part(object, Part::Variant(file.clone()), chunks)
+            .await?;
+        Ok(file)
     }
 
     async fn write_part(&self, object: &ObjectId, part: Part, chunks: Vec<Bytes>) -> Result<()> {
@@ -181,7 +248,11 @@ impl Inner {
         self.store.in_time(&key, self.store.write(&key, body)).await
     }
 
-    fn list_variants(&self, images: &ImageRules, source: &ImageInfo) -> Vec<UploadedVariant> {
+    pub(super) fn list_variants(
+        &self,
+        images: &ImageRules,
+        source: &ImageInfo,
+    ) -> Vec<UploadedVariant> {
         let mut variants: Vec<_> = images
             .variants
             .iter()
@@ -198,4 +269,8 @@ impl Inner {
         variants.sort_by(|a, b| a.name.cmp(&b.name));
         variants
     }
+}
+
+fn lock(outcome: &Mutex<Outcome>) -> std::sync::MutexGuard<'_, Outcome> {
+    outcome.lock().unwrap_or_else(PoisonError::into_inner)
 }

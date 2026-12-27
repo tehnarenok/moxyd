@@ -96,11 +96,7 @@ impl Pipeline {
         for transform in self.transforms() {
             transform.fingerprint(&mut out);
         }
-        out.tag(match self.encoder.format() {
-            OutputFormat::Jpeg => "jpeg",
-            OutputFormat::Png => "png",
-            OutputFormat::Webp => "webp",
-        });
+        out.tag(self.encoder.format().name());
         out.bytes(&[self.quality.unwrap_or(0)]);
         out.finish()
     }

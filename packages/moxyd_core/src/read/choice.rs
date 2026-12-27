@@ -54,11 +54,7 @@ impl Choices {
                         err => fail(&err.to_string()),
                     })?;
                     Ok(Arc::new(Candidate {
-                        file: format!(
-                            "{name}_{}.{}",
-                            fingerprint(output),
-                            format_name(output.format)
-                        ),
+                        file: format!("{name}_{}.{}", fingerprint(output), output.format.name()),
                         output: output.clone(),
                     }))
                 })
@@ -156,19 +152,10 @@ impl Wanted {
     }
 }
 
-/// In URLs, in file names and in the config.
-pub fn format_name(format: OutputFormat) -> &'static str {
-    match format {
-        OutputFormat::Jpeg => "jpeg",
-        OutputFormat::Png => "png",
-        OutputFormat::Webp => "webp",
-    }
-}
-
 fn parse_format(name: &str) -> Option<OutputFormat> {
     OutputFormat::ALL
         .into_iter()
-        .find(|&format| format_name(format) == name)
+        .find(|format| format.name() == name)
 }
 
 #[cfg(test)]

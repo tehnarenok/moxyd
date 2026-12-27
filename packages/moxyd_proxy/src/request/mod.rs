@@ -10,10 +10,10 @@ use axum::http::{
 use moxyd_auth::ROOT;
 use moxyd_core::{Credentials, OutputFormat};
 
-pub use body::{Lent, drain};
+pub use body::{Lent, Rest, drain};
 pub use conditions::{RequestedRange, matches_etag, range};
 
-use crate::{error::Refusal, response::format_name};
+use crate::error::Refusal;
 
 /// More than two are not expected. Without a limit, one request could cause any
 /// amount of work.
@@ -76,7 +76,7 @@ pub fn accepted(headers: &HeaderMap) -> Vec<OutputFormat> {
     OutputFormat::ALL
         .into_iter()
         .filter(|&format| {
-            let name = format_name(format);
+            let name = format.name();
             ranges
                 .iter()
                 .any(|range| range.strip_prefix("image/") == Some(name))

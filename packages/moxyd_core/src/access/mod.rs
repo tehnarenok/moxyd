@@ -9,7 +9,7 @@ use std::{
 
 use moxyd_auth::{Issuer, ObjectPath, Target, UploadPath, UrlName, Verifier};
 use moxyd_image::OutputFormat;
-use moxyd_storage::{MediaType, ObjectId, Tenant};
+use moxyd_storage::{MediaType, ObjectId, Tenant, TokenName};
 use moxyd_types::{is_name, is_value};
 use uuid::Uuid;
 
@@ -78,6 +78,8 @@ pub struct Opened {
 pub struct AllowedUpload {
     /// The smaller limit of the config and the token.
     pub max_size: u64,
+    /// `None` if the token can be used until it expires.
+    pub once: Option<TokenName>,
     pub rules: UploadRules,
 }
 
@@ -171,12 +173,21 @@ impl Rules {
     ) -> Result<()> {
         let (_, access) = self.locate(&object.bucket, object.tenant.as_ref(), object.media)?;
         if access.visibility == Visibility::Private {
-            // Any name: a token does not see it.
-            let path = ObjectPath {
-                object: object.clone(),
-                name: UrlName::Orig,
-            };
-            self.check_cookies(&path.target(), credentials, now)?;
+            match self.verifier.signed_exists(object, credentials.query, now) {
+                Some(signed) => {
+                    if !signed.map_err(unauthorized)?.allowed() {
+                        return Err(Error::Forbidden);
+                    }
+                }
+                None => {
+                    // Any name: a token does not see it.
+                    let path = ObjectPath {
+                        object: object.clone(),
+                        name: UrlName::Orig,
+                    };
+                    self.check_cookies(&path.target(), credentials, now)?;
+                }
+            }
         }
         check_ttl(object, access, now)?;
         Ok(())
@@ -215,6 +226,10 @@ impl Rules {
         };
         Ok(AllowedUpload {
             max_size: token.max_size().map_or(max_size, |max| max.min(max_size)),
+            once: token.once().map(|once| TokenName {
+                day: once.day,
+                hash: once.hash,
+            }),
             rules,
         })
     }

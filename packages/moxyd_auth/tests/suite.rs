@@ -122,7 +122,7 @@ fn verifier_with(allow: Vec<Rule>) -> Verifier {
 
 /// Allows everything in `my-bucket`.
 fn verifier() -> Verifier {
-    let ops = [Op::Read, Op::Write, Op::Delete];
+    let ops = [Op::Read, Op::ReadUrl, Op::Write, Op::WriteMany, Op::Delete];
     verifier_with(vec![rule(&ALL_TENANTS, true, &ops)])
 }
 
@@ -214,17 +214,28 @@ fn vectors() {
     let (signer, scope) = (signer(), user("123"));
     let tokens = [
         signer.read_token(&[grant(scope.clone())], HOUR, at(NOW)),
-        signer.write_token(&upload(scope.clone()), HOUR, at(NOW)),
+        signer.reusable_write_token(&upload(scope.clone()), HOUR, at(NOW)),
         signer.delete_token(&deletion(scope), HOUR, at(NOW)),
     ];
     for (token, vector) in tokens.iter().zip(vectors["tokens"].as_array().unwrap()) {
         assert_eq!(token.as_ref().unwrap(), &text(&vector["token"]));
     }
 
+    // Has random bytes, so it can only be verified.
+    let once = &vectors["tokens"][3];
+    let access = verifier().write_token(&text(&once["token"]), at(NOW));
+    let access = access.unwrap();
+    assert!(access.allows(&USER, MediaType::Images));
+    assert_eq!(access.max_size(), Some(1 << 20));
+    let name = access.once().unwrap();
+    let hash: String = name.hash.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(hash, text(&once["used_name"]));
+    assert_eq!(name.day, once["used_day"].as_u64().unwrap());
+
     // `iat` and `exp` are exactly those of the vectors.
     let signer = signer.with_url_step(secs(1)).unwrap();
     let signed_urls = vectors["signed_urls"].as_array().unwrap();
-    assert_eq!(signed_urls.len(), 6);
+    assert_eq!(signed_urls.len(), 8);
     for vector in signed_urls {
         let object = ObjectId {
             bucket: text(&vector["bucket"]),
@@ -239,6 +250,20 @@ fn vectors() {
             },
             id: text(&vector["id"]).parse().unwrap(),
         };
+        if vector["name"] == "?" {
+            let query = signer.sign_exists(&object, HOUR, at(NOW)).unwrap();
+            assert_eq!(
+                query,
+                format!(
+                    "for=exists&key={KEY_ID}&iat={NOW}&exp={}&sig={}",
+                    NOW + 3600,
+                    text(&vector["sig"])
+                )
+            );
+            let access = verifier().signed_exists(&object, &query, at(NOW));
+            assert!(access.unwrap().unwrap().allowed());
+            continue;
+        }
         let (name, requested, form) = match vector["name"].as_str().unwrap() {
             "_orig" => (UrlName::Orig, "_orig", ""),
             "*" => (UrlName::Template, "small", "for=variants&"),
@@ -278,15 +303,19 @@ fn round_trip() {
                     max_size,
                     ..upload(scope.clone())
                 };
-                let token = signer.write_token(&upload, HOUR, at(NOW)).unwrap();
-                let access = verifier.write_token(&token, at(NOW)).unwrap();
-                assert!(access.allows(&target, media));
                 let other = match media {
                     MediaType::Files => MediaType::Images,
                     MediaType::Images => MediaType::Files,
                 };
-                assert!(!access.allows(&target, other));
-                assert_eq!(access.max_size(), max_size);
+                let once = signer.write_token(&upload, HOUR, at(NOW)).unwrap();
+                let many = signer.reusable_write_token(&upload, HOUR, at(NOW)).unwrap();
+                for (token, is_once) in [(once, true), (many, false)] {
+                    let access = verifier.write_token(&token, at(NOW)).unwrap();
+                    assert!(access.allows(&target, media));
+                    assert!(!access.allows(&target, other));
+                    assert_eq!(access.max_size(), max_size);
+                    assert_eq!(access.once().is_some(), is_once);
+                }
             }
         }
 
@@ -294,6 +323,103 @@ fn round_trip() {
         let access = verifier.delete_token(&token.unwrap(), at(NOW)).unwrap();
         assert!(access.allows(&target));
     }
+}
+
+#[test]
+fn tokens_that_work_once_are_unique() {
+    let (signer, verifier) = (signer(), verifier());
+    let name = |token: &str| verifier.write_token(token, at(NOW)).unwrap().once();
+    let token = |lifetime| {
+        signer
+            .write_token(&upload(user("123")), lifetime, at(NOW))
+            .unwrap()
+    };
+    let tokens = [token(HOUR), token(HOUR)];
+    assert_ne!(tokens[0], tokens[1]);
+    let first = name(&tokens[0]).unwrap();
+    assert_eq!(name(&tokens[0]), Some(first));
+    assert_ne!(name(&tokens[1]), Some(first));
+    assert_eq!(first.day, NOW / 86_400);
+
+    // The day on which it expires, not on which it was issued.
+    let late = signer.write_token(&upload(user("123")), HOUR, at(MIDNIGHT - 60));
+    let late = verifier.write_token(&late.unwrap(), at(MIDNIGHT)).unwrap();
+    assert_eq!(late.once().unwrap().day, MIDNIGHT / 86_400);
+}
+
+#[test]
+fn asking_whether_an_object_exists() {
+    let signer = signer();
+    let object = object_path(&format!("/my-bucket/users/123/images/{ID}/small")).object;
+    let query = signer.sign_exists(&object, HOUR, at(NOW + 7)).unwrap();
+    // Not rounded.
+    assert!(query.starts_with(&format!("for=exists&key={KEY_ID}&iat={}&", NOW + 7)));
+
+    let verify = |verifier: &Verifier, object: &ObjectId, query: &str, now| {
+        let access = verifier.signed_exists(object, query, at(now)).unwrap();
+        access.map(|access| access.allowed())
+    };
+    let all = verifier();
+    assert_eq!(verify(&all, &object, &query, NOW), Ok(true));
+    assert!(is_expired(verify(&all, &object, &query, NOW + 3607)));
+    assert!(all.signed_exists(&object, "a=1", at(NOW)).is_none());
+
+    // Every right for this place is enough, but not one for another place.
+    for (op, allowed) in [
+        (Op::Read, true),
+        (Op::ReadUrl, true),
+        (Op::Write, true),
+        (Op::WriteMany, true),
+        (Op::Delete, false),
+    ] {
+        let here = verifier_with(vec![rule(&[Some("users")], false, &[op])]);
+        assert_eq!(verify(&here, &object, &query, NOW), Ok(allowed), "{op:?}");
+        let other = verifier_with(vec![rule(&[None, Some("public")], true, &[op])]);
+        assert_eq!(verify(&other, &object, &query, NOW), Ok(false), "{op:?}");
+    }
+
+    let others: [fn(&mut ObjectId); 6] = [
+        |o| o.bucket = "other".into(),
+        |o| o.tenant = None,
+        |o| o.tenant.as_mut().unwrap().name = "public".into(),
+        |o| o.tenant.as_mut().unwrap().value = Some("124".into()),
+        |o| o.media = MediaType::Files,
+        |o| o.id = OTHER_ID.parse().unwrap(),
+    ];
+    for (i, change) in others.iter().enumerate() {
+        let mut other = object.clone();
+        change(&mut other);
+        assert!(is_bad_signature(verify(&all, &other, &query, NOW)), "{i}");
+    }
+
+    // Neither gives access to the content, nor the other way round.
+    for name in ["small", "_orig"] {
+        let path = format!("/my-bucket/users/123/images/{ID}/{name}");
+        assert!(is_malformed(check_url(&path, &query, NOW)));
+        let as_url = query.replace("for=exists&", "");
+        assert!(is_bad_signature(check_url(&path, &as_url, NOW)));
+    }
+    for name in ["small", "_orig", "{variant}"] {
+        let url = url(&format!("users/123/images/{ID}/{name}"));
+        let (_, query) = split(&signer.sign_url(&url, HOUR, at(NOW)).unwrap());
+        assert!(is_malformed(verify(&all, &object, &query, NOW)));
+        let query = query.replace("for=variants&", "");
+        let query = format!("for=exists&{query}");
+        assert!(is_bad_signature(verify(&all, &object, &query, NOW)));
+    }
+
+    // The limit is the one of signed URLs.
+    let long = |lifetime| {
+        let query = signer.sign_exists(&object, lifetime, at(NOW)).unwrap();
+        verify(&all, &object, &query, NOW)
+    };
+    assert_eq!(long(7 * DAY), Ok(true));
+    assert!(is_lifetime(long(7 * DAY + secs(1))));
+
+    let mut bad = object.clone();
+    bad.tenant.as_mut().unwrap().value = Some("1\n2".into());
+    assert!(is_invalid_request(signer.sign_exists(&bad, HOUR, at(NOW))));
+    assert!(is_malformed(verify(&all, &bad, &query, NOW)));
 }
 
 #[test]
@@ -347,7 +473,7 @@ fn scopes_and_issuer_rules() {
             .filter_map(|(i, tenant)| (set >> i & 1 == 1).then_some(tenant))
             .collect();
         for any_param in [false, true] {
-            for op in [Op::Read, Op::Write, Op::Delete] {
+            for op in [Op::Read, Op::ReadUrl, Op::Write, Op::WriteMany, Op::Delete] {
                 let verifier = verifier_with(vec![rule(&tenants, any_param, &[op])]);
 
                 for (scope, row) in scope_table() {
@@ -377,6 +503,9 @@ fn scopes_and_issuer_rules() {
                     }
                     let token = signer().write_token(&upload(scope.clone()), HOUR, at(NOW));
                     let write = verifier.write_token(&token.unwrap(), at(NOW)).unwrap();
+                    let token =
+                        signer().reusable_write_token(&upload(scope.clone()), HOUR, at(NOW));
+                    let many = verifier.write_token(&token.unwrap(), at(NOW)).unwrap();
                     let token = signer().delete_token(&deletion(scope), secs(60), at(NOW));
                     let delete = verifier.delete_token(&token.unwrap(), at(NOW)).unwrap();
                     for (i, target) in targets.iter().enumerate() {
@@ -385,18 +514,22 @@ fn scopes_and_issuer_rules() {
                             write.allows(target, MediaType::Images),
                             ruled && op == Op::Write
                         );
+                        assert_eq!(
+                            many.allows(target, MediaType::Images),
+                            ruled && op == Op::WriteMany
+                        );
                         assert_eq!(delete.allows(target), ruled && op == Op::Delete);
                     }
                 }
 
-                // A signed URL counts as reading and never needs `any_param`.
+                // A signed URL is an operation of its own and never needs `any_param`.
                 for (i, path) in ["", "public/", "users/123/"].iter().enumerate() {
                     let url = url(&format!("{path}images/{ID}/small"));
                     let (path, query) = split(&signer().sign_url(&url, HOUR, at(NOW)).unwrap());
                     let access = verifier.signed_url(&object_path(&path), &query, at(NOW));
                     assert_eq!(
                         access.unwrap().unwrap().allowed(),
-                        set >> i & 1 == 1 && op == Op::Read
+                        set >> i & 1 == 1 && op == Op::ReadUrl
                     );
                 }
             }
@@ -1325,7 +1458,7 @@ fn invalid_issuers() {
         |i| i.max_lifetime.read = Duration::ZERO,
         |i| i.max_lifetime.write = Duration::ZERO,
         |i| i.max_lifetime.delete = Duration::ZERO,
-        |i| i.max_lifetime.url = Duration::ZERO,
+        |i| i.max_lifetime.read_url = Duration::ZERO,
         |i| i.allow[0].tenants = vec!["_default".into()],
         |i| i.allow[0].bucket = "Bad".into(),
         |i| {
@@ -1860,6 +1993,7 @@ fn random_input_never_panics() {
         for path in [path, &noise_text] {
             if let Ok(path) = ObjectPath::parse(path) {
                 let _ = verifier.signed_url(&path, query, now);
+                let _ = verifier.signed_exists(&path.object, query, now);
             }
         }
         let _ = verifier.signed_url(&valid, query, now);

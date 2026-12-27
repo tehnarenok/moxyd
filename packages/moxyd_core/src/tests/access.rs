@@ -124,48 +124,49 @@ async fn reading() {
             Forbidden,
             Forbidden,
         ),
-        // From here on the cookie is valid, so `exists` always works.
+        // From here on the cookie is valid, but a signature is never ignored. None
+        // of these is one for `exists`.
         (
             "signature",
             sign(&env.signer, &image, small(), NOW),
             Allowed,
-            Allowed,
+            Unauthorized,
         ),
         (
             "signature for all variants",
             sign(&env.signer, &image, UrlName::Template, NOW),
             Allowed,
-            Allowed,
+            Unauthorized,
         ),
         (
             "signature of another name",
             sign(&env.signer, &image, UrlName::Orig, NOW),
             Unauthorized,
-            Allowed,
+            Unauthorized,
         ),
         (
             "expired signature",
             sign(&env.signer, &image, small(), old),
             Unauthorized,
-            Allowed,
+            Unauthorized,
         ),
         (
             "forged signature",
             sign(&stranger, &image, small(), NOW),
             Unauthorized,
-            Allowed,
+            Unauthorized,
         ),
         (
             "signature of an issuer without this tenant",
             sign(&limited, &image, small(), NOW),
             Forbidden,
-            Allowed,
+            Unauthorized,
         ),
         (
             "broken signature",
             query("sig=".into()),
             Unauthorized,
-            Allowed,
+            Unauthorized,
         ),
     ] {
         let credentials = Credentials {
@@ -201,13 +202,40 @@ async fn reading() {
         assert!(!env.core.exists(&public, &credentials).await.unwrap());
     }
 
-    // A signature is never enough for `exists`.
-    let signed = self::sign(&env.signer, &image, small(), NOW);
-    let credentials = Credentials {
-        query: &signed,
-        ..Default::default()
-    };
-    assert!(unauthorized(&env.core.exists(&image, &credentials).await));
+    // A signature for `exists` is enough, and good for nothing else.
+    let other = object(OTHER_USER, MediaType::Images, NOW);
+    let signed = |signer: &Signer, now| signer.sign_exists(&image, HOUR, at(now)).unwrap();
+    for (name, query, expected) in [
+        ("valid", signed(&env.signer, NOW), Allowed),
+        ("expired", signed(&env.signer, old), Unauthorized),
+        ("forged", signed(&stranger, NOW), Unauthorized),
+        (
+            "issuer without this tenant",
+            signed(&limited, NOW),
+            Forbidden,
+        ),
+    ] {
+        let credentials = Credentials {
+            query: &query,
+            ..Default::default()
+        };
+        let result = env.core.exists(&image, &credentials).await;
+        let result = match result {
+            Ok(exists) => {
+                assert!(!exists);
+                Allowed
+            }
+            Err(Error::Unauthorized(_)) => Unauthorized,
+            Err(Error::Forbidden) => Forbidden,
+            Err(err) => panic!("{name}: {err}"),
+        };
+        assert_eq!(result, expected, "{name}");
+        assert!(unauthorized(&env.core.exists(&other, &credentials).await));
+        for file in ["lazy", "_orig"] {
+            let opened = env.core.open(&path(&image, file), &credentials, &[]);
+            assert!(unauthorized(&opened), "{name}");
+        }
+    }
 }
 
 #[tokio::test]

@@ -10,10 +10,11 @@
 use std::{collections::HashMap, env, future::Future, io, ops::RangeBounds, path::PathBuf};
 
 use bytes::Bytes;
-use futures::{StreamExt, TryStreamExt, stream};
+use futures::{StreamExt, TryStreamExt, future::join_all, stream};
 use moxyd_storage::{
     BackendConfig, BoxError, BucketConfig, EncryptionConfig, EncryptionKey, Error, FsConfig,
     MediaType, ObjectId, ObjectKey, Part, S3Config, SecretKey, Storage, StorageConfig, Tenant,
+    TokenName, TokenUse,
 };
 use opendal::{Operator, services};
 use rand::{Rng, RngExt};
@@ -862,6 +863,145 @@ async fn check() {
                 Err(Error::Unavailable { storage, .. }) if storage == "main"
             ));
         }
+    })
+    .await;
+}
+
+const KEY_1: &str = "moxyd_keys/1";
+
+#[track_caller]
+fn assert_wrong_key(result: Result<(), Error>, id: u32) {
+    let err = result.unwrap_err();
+    assert!(
+        matches!(&err, Error::WrongEncryptionKey { key_id, .. } if *key_id == id),
+        "{err:?}"
+    );
+    let text = format!("encryption key {id} is not the one that was used in this storage");
+    assert!(err.to_string().contains(&text), "{err}");
+}
+
+#[tokio::test]
+async fn wrong_encryption_key() {
+    each(|env| async move {
+        // A storage from before there were such files. `check` writes nothing.
+        write(&env.storage, &orig(SECRET), b"data").await.unwrap();
+        env.storage.check().await.unwrap();
+        assert_eq!(env.files().await.len(), 1);
+
+        for _ in 0..2 {
+            env.storage.prepare().await.unwrap();
+            env.storage.check().await.unwrap();
+        }
+        assert_eq!(env.files().await.len(), 2);
+        assert!(!env.raw.read(KEY_1).await.unwrap().is_empty());
+
+        let other = env.with_keys(keys(1, &[(1, 2)]));
+        assert_wrong_key(other.check().await, 1);
+        assert_wrong_key(other.prepare().await, 1);
+
+        // A new key next to the old one. Only `prepare` remembers it.
+        let rotated = env.with_keys(keys(2, &[(1, 1), (2, 2)]));
+        rotated.check().await.unwrap();
+        env.with_keys(keys(2, &[(1, 1), (2, 3)]))
+            .check()
+            .await
+            .unwrap();
+        rotated.prepare().await.unwrap();
+        assert_wrong_key(env.with_keys(keys(1, &[(1, 1), (2, 3)])).check().await, 2);
+        assert_wrong_key(env.with_keys(keys(2, &[(1, 2), (2, 2)])).check().await, 1);
+        // The old key was removed from the config.
+        env.with_keys(keys(2, &[(2, 2)])).prepare().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn many_starts_at_once() {
+    each(|env| async move {
+        for _ in 0..10 {
+            env.raw.delete(KEY_1).await.unwrap();
+            let start = |byte: u8| {
+                let storage = env.with_keys(keys(1, &[(1, byte)]));
+                async move { (byte, storage.prepare().await) }
+            };
+            let results = join_all((0..20).map(|n| start(n % 2))).await;
+
+            let good: Vec<u8> = results
+                .iter()
+                .filter(|(_, result)| result.is_ok())
+                .map(|(byte, _)| *byte)
+                .collect();
+            assert_eq!(good.len(), 10, "{results:?}");
+            assert!(good.iter().all(|byte| *byte == good[0]), "{results:?}");
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn unfinished_key_file() {
+    each(|env| async move {
+        env.raw.write(KEY_1, "").await.unwrap();
+        env.storage.check().await.unwrap();
+        assert!(env.raw.read(KEY_1).await.unwrap().is_empty());
+
+        env.storage.prepare().await.unwrap();
+        assert_wrong_key(env.with_keys(keys(1, &[(1, 2)])).check().await, 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn no_key_files_without_encryption() {
+    each(|env| async move {
+        let mut config = config(env.backend.clone(), Some(keys(1, &[(1, 1)])));
+        config.buckets.retain(|name, _| name == PLAIN);
+        Storage::new(config).unwrap().prepare().await.unwrap();
+        assert!(env.files().await.is_empty());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn used_tokens() {
+    each(|env| async move {
+        let token = TokenName {
+            day: 20_000,
+            hash: [0xab; 32],
+        };
+        let path = format!("moxyd_used/20000/{}", "ab".repeat(32));
+        let unused = env.storage.token_use(PLAIN, &token).await;
+        assert_eq!(unused.unwrap(), TokenUse::Unused);
+
+        let objects: Vec<_> = (0..50).map(|_| object(PLAIN)).collect();
+        let uses = objects.iter().map(|object| async {
+            let first = env.storage.use_token(object, &token).await.unwrap();
+            first.then_some(object.id)
+        });
+        let winners: Vec<Uuid> = join_all(uses).await.into_iter().flatten().collect();
+        assert_eq!(winners.len(), 1);
+
+        // Another bucket of the same storage knows it too.
+        for bucket in [PLAIN, SECRET] {
+            let used = env.storage.token_use(bucket, &token).await;
+            assert_eq!(used.unwrap(), TokenUse::By(winners[0]));
+        }
+        assert_eq!(env.files().await, std::slice::from_ref(&path));
+        let next_day = TokenName {
+            day: 20_001,
+            ..token
+        };
+        let unused = env.storage.token_use(PLAIN, &next_day).await;
+        assert_eq!(unused.unwrap(), TokenUse::Unused);
+
+        for content in ["", "no id"] {
+            env.raw.write(&path, content).await.unwrap();
+            let used = env.storage.token_use(PLAIN, &token).await;
+            assert_eq!(used.unwrap(), TokenUse::Unknown);
+            assert!(!env.storage.use_token(&objects[0], &token).await.unwrap());
+        }
+        let unknown = env.storage.token_use("other", &token).await;
+        assert!(matches!(unknown, Err(Error::UnknownBucket)));
     })
     .await;
 }

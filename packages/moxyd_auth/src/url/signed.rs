@@ -3,12 +3,23 @@ use std::fmt;
 use crate::error::{Error, Result};
 
 const FOR_VARIANTS: &str = "variants";
+const FOR_EXISTS: &str = "exists";
+
+/// What a signature covers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Form {
+    /// Exactly the name in the URL.
+    Name,
+    /// `for=variants`: all variants of an image.
+    Variants,
+    /// `for=exists`: only the question whether the object exists.
+    Exists,
+}
 
 /// Query parameters of a signed URL, still as text.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct SignedParams<'a> {
-    /// `for=variants`
-    pub all_variants: bool,
+    pub form: Form,
     pub key: &'a str,
     pub iat: &'a str,
     pub exp: &'a str,
@@ -17,8 +28,10 @@ pub struct SignedParams<'a> {
 
 impl fmt::Display for SignedParams<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.all_variants {
-            write!(f, "for={FOR_VARIANTS}&")?;
+        match self.form {
+            Form::Name => {}
+            Form::Variants => write!(f, "for={FOR_VARIANTS}&")?,
+            Form::Exists => write!(f, "for={FOR_EXISTS}&")?,
         }
         let Self {
             key, iat, exp, sig, ..
@@ -50,9 +63,10 @@ impl<'a> SignedParams<'a> {
 
         Some((|| {
             Ok(Self {
-                all_variants: match find("for")? {
-                    None => false,
-                    Some(FOR_VARIANTS) => true,
+                form: match find("for")? {
+                    None => Form::Name,
+                    Some(FOR_VARIANTS) => Form::Variants,
+                    Some(FOR_EXISTS) => Form::Exists,
                     Some(_) => return Err(Error::Malformed("unknown value of `for`")),
                 },
                 key: require("key")?,

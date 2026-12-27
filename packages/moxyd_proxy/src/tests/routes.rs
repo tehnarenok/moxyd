@@ -168,6 +168,21 @@ async fn existence() {
     let signed = env.sign(&format!("{user}/_orig"), HOUR);
     let query = signed.split_once('?').unwrap().1;
     assert_eq!(head(&format!("{user}?{query}"), "").await, 401);
+
+    // With its own signature, which is good for nothing else.
+    let sign = |path: &str| {
+        let object = moxyd_auth::ObjectPath::parse_unnamed(path).unwrap();
+        let query = env.signer.sign_exists(&object, HOUR, SystemTime::now());
+        query.unwrap()
+    };
+    let query = sign(&user);
+    assert_eq!(head(&format!("{user}?{query}"), "").await, 200);
+    assert_eq!(head(&format!("{user}/_orig?{query}"), "").await, 401);
+    assert_eq!(head(&format!("{public}?{query}"), "").await, 200);
+    let missing = format!("{}/{ID}", user.rsplit_once('/').unwrap().0);
+    assert_eq!(head(&format!("{missing}?{query}"), "").await, 401);
+    let query = sign(&missing);
+    assert_eq!(head(&format!("{missing}?{query}"), "").await, 404);
 }
 
 #[tokio::test]
@@ -256,6 +271,7 @@ fn every_error() {
         (Core::InvalidImage(secret()), 422, "invalid_image"),
         (Core::Input(secret()), 400, "bad_request"),
         (Core::Busy, 503, "busy"),
+        (Core::AlreadyUsed, 409, "already_used"),
         (Core::Storage(secret()), 500, "internal"),
         (Core::Encode(secret()), 500, "internal"),
         (Core::InvalidConfig("secret".into()), 500, "internal"),

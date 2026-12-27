@@ -3,6 +3,7 @@
 
 mod access;
 mod log;
+mod once;
 mod original;
 mod read;
 mod upload;
@@ -75,7 +76,13 @@ fn issuer(name: &str, byte: u8, no_tenant: bool, tenants: &[&str]) -> Issuer {
             no_tenant,
             tenants: tenants.iter().map(|&name| name.into()).collect(),
             any_param: true,
-            ops: vec![Operation::Read, Operation::Write, Operation::Delete],
+            ops: vec![
+                Operation::Read,
+                Operation::ReadUrl,
+                Operation::Write,
+                Operation::WriteMany,
+                Operation::Delete,
+            ],
         }],
     }
 }
@@ -145,7 +152,11 @@ fn config(dir: &TempDir) -> CoreConfig {
             issuer("other", 2, false, &["public"]),
         ],
         limits: CoreLimits {
+            upload_memory: 8 << 20,
             source_memory: 8 << 20,
+            file_uploads: 32,
+            variant_wait: Duration::from_secs(50),
+            max_waiting_variants: 1000,
             upload_idle_timeout: ms(5000),
             image_upload_timeout: ms(20_000),
             image_storage_timeout: ms(20_000),
@@ -309,10 +320,11 @@ impl Env {
             .collect()
     }
 
-    /// Names of all stored files, sorted.
+    /// Names of all stored files of objects, sorted.
     fn files(&self) -> Vec<String> {
         fn walk(dir: &std::path::Path, files: &mut Vec<String>) {
-            for entry in std::fs::read_dir(dir).unwrap() {
+            // Missing if nothing was ever stored.
+            for entry in std::fs::read_dir(dir).into_iter().flatten() {
                 let path = entry.unwrap().path();
                 match path.is_dir() {
                     true => walk(&path, files),
@@ -321,14 +333,19 @@ impl Env {
             }
         }
         let mut files = Vec::new();
-        walk(self.dir.path(), &mut files);
+        walk(&self.dir.path().join("moxyd_data"), &mut files);
         files.sort();
         files
     }
 
     async fn wait_until_idle(&self) {
         let inner = &self.core.inner;
-        wait_for(|| inner.running.is_empty() && inner.memory.is_free()).await;
+        let is_idle = || {
+            inner.running.is_empty()
+                && inner.upload_memory.is_free()
+                && inner.source_memory.is_free()
+        };
+        wait_for(is_idle).await;
     }
 }
 
@@ -495,6 +512,10 @@ async fn invalid_configs() {
     check(|c| c.storage.storages.clear(), "unknown storage");
     check(|c| c.issuers[0].keys.clear(), "no keys");
     check(|c| c.image_limits.max_jobs = 0, "max_jobs");
+    check(|c| c.limits.upload_memory = MAX_IMAGE - 1, "upload_memory");
+    check(|c| c.limits.upload_memory = u64::MAX, "upload_memory");
+    check(|c| c.limits.file_uploads = 0, "file_uploads");
+    check(|c| c.limits.max_waiting_variants = 0, "max_waiting");
     check(|c| c.limits.source_memory = MAX_IMAGE - 1, "source_memory");
     check(|c| c.limits.source_memory = u64::MAX, "source_memory");
     check(
@@ -519,6 +540,7 @@ async fn invalid_configs() {
 
     let mut exact = config(&dir);
     exact.limits.source_memory = MAX_IMAGE;
+    exact.limits.upload_memory = MAX_IMAGE;
     let core = Core::new(exact).unwrap();
     core.check().await.unwrap();
 }

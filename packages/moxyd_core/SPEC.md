@@ -29,8 +29,10 @@ pub struct Core;
 
 impl Core {
     pub fn new(config: CoreConfig) -> Result<Self>;
-    /// For startup: are all storages reachable?
+    /// Are all storages reachable, and are the encryption keys the right ones?
     pub async fn check(&self) -> Result<()>;
+    /// The same for the start of a server: also remembers new keys.
+    pub async fn prepare(&self) -> Result<()>;
 
     /// `size` is the announced one, for an early refusal.
     pub async fn upload<S>(&self, area: &UploadPath, credentials: &Credentials<'_>, size: Option<u64>, body: S) -> Result<Uploaded>
@@ -62,7 +64,12 @@ pub struct Uploaded {
     pub size: u64,
     pub serves_orig: bool,
     pub info: MediaInfo,
+    /// The answer of an earlier upload with the same token. Nothing was stored.
+    /// The body was not needed, and these are its limits for whoever drops it.
+    pub repeated: Option<Unread>,
 }
+
+pub struct Unread { pub max_size: u64, pub idle_timeout: Duration }
 
 /// What is known only for one kind of media. A new kind is a new entry here.
 #[non_exhaustive]
@@ -119,8 +126,16 @@ pub struct CoreConfig {
 }
 
 pub struct CoreLimits {
-    /// Encoded source images in memory: uploads, and originals read for variants.
+    /// Encoded images in memory while they are uploaded.
+    pub upload_memory: u64,               // 256MiB
+    /// Encoded originals in memory that are read for variants.
     pub source_memory: u64,               // 256MiB
+    /// Uploads of files at once.
+    pub file_uploads: usize,              // 32
+    /// Longest wait of a request for a missing variant.
+    pub variant_wait: Duration,           // 50s
+    /// Missing variants that wait at once.
+    pub max_waiting_variants: usize,      // 1000
     /// Longest pause between two parts of an upload.
     pub upload_idle_timeout: Duration,    // 30s
     /// Longest upload of an image, because it is held in memory. Files have none.
@@ -142,12 +157,9 @@ pub struct Tenant {
     pub access: Access,
 }
 
-pub struct Parameter { /* name, pattern */ }
-
-impl Parameter {
-    /// `pattern` always matches the whole value.
-    pub fn new(name: &str, pattern: &str) -> Result<Self>;
-}
+/// From `moxyd_types`, because `moxyd_sdk` needs the same rule. The pattern always
+/// matches the whole value.
+pub use moxyd_types::Parameter;
 
 pub struct Access {
     pub visibility: Visibility,           // Private | Public
@@ -191,10 +203,10 @@ The same order for `open`, `exists` and `upload`:
 | Operation | Public | Private |
 |---|---|---|
 | `open` | None needed, none checked | A signature in `query`. If there is none: `cookies` |
-| `exists` | None needed | `cookies`. Never a signature |
+| `exists` | None needed | A signature with `for=exists` in `query`. If there is none: `cookies` |
 | `upload` | `upload_token` always, also in a public bucket | The same |
 
-- If there is a signature, only it is checked. There is no fallback to the cookies.
+- If there is a signature, only it is checked. There is no fallback to the cookies. A signature for the content is `Unauthorized` for `exists`, and the other way round.
 - Of several cookies, one that covers the request is enough. If none does: `Forbidden` if at least one is valid, otherwise `Unauthorized`.
 - `Unauthorized` holds the reason from `moxyd_auth` for the log. The client never sees it.
 
@@ -238,11 +250,27 @@ It is a hash of the name, not of the content, so it needs no storage. A file nam
 
 `UploadPath` is bucket, tenant and media type. The id is made here, **the only place that creates UUIDs**, after the access check.
 
+### Tokens that work once
+
+A token with `once` stores at most one object (root spec, section 6). Which ones were used is in the storage, see `Storage::use_token`.
+
+1. After the access check, claim the token in a set in memory. If an upload with it is running in this process: `Busy`.
+2. If the token was used before, read `_meta` of the object that used it, and return the same answer with `repeated`. The body is not read. Variants are listed with the current config.
+3. Upload as below, up to `_meta`.
+4. Mark the token as used by this object. **Only one can win**, also with several processes. Who is too late removes the own object and returns the answer of the winner, as in step 2.
+5. Write `_meta`.
+
+- The token is used only at the end, so a broken connection or a refused file does not cost it.
+- `AlreadyUsed` if the token is marked, but there is no answer: after a crash between steps 4 and 5, if `_meta` could not be written, or if the marking itself was interrupted. The client needs a new token. Before that, step 2 looks again for one second, because another process may be between these two steps.
+- S3 can say "exists already" to the one who has won, if the first answer was lost and the request was repeated. So the content of the file decides, not the answer.
+
 ### Files
+
+At most `file_uploads` at once, because each holds one part for S3 in memory. This is checked before the body is read, more are `Busy`.
 
 1. Collect the first bytes, at most 8 KiB, and detect the type. Check `allow` and `unknown`.
 2. Stream into `_orig`. Count the size and compute SHA-256 on the way. Above the limit (the smaller of `files.max_size` and `max_size` of the token) the stream fails, and `moxyd_storage` leaves nothing behind.
-3. Write `_meta`. If that fails, delete the object.
+3. Mark the token as used, and write `_meta`. If that fails, delete the object.
 
 ### Images
 
@@ -251,7 +279,7 @@ Images are at most a few megabytes and are needed as a whole, so they are collec
 1. Collect the body within the memory limit of section 7. The same limits of size.
 2. Detect the format. Only the formats of `moxyd_image`; the size from `probe` must be within `max_pixels`.
 3. Process the outputs of variants with `sync` (all formats that fit) and `default_sync` (the first one that fits), in **one** job.
-4. Write `_orig` and the results in parallel, then `_meta`. Each result is written as soon as it is ready, and no write takes longer than `image_storage_timeout`.
+4. Write `_orig` and the results in parallel. Then mark the token as used, and write `_meta`. Each result is written as soon as it is ready, and no write takes longer than `image_storage_timeout`.
 5. If `_orig` or `_meta` fails, delete the object, and the upload fails. If a variant fails, only log it: it is made at the first request.
 
 What a failure in step 3 means:
@@ -263,6 +291,7 @@ What a failure in step 3 means:
 
 - A large photo is therefore always kept, and one heavy variant does not stop the small ones.
 - Outputs that fit alone but not together: `moxyd_image` leaves out the heaviest. They are made at the first request.
+- Outputs that failed with `Busy` go into the line of section 6 after the upload. They read the original from the storage again, so nothing is held while they wait. Otherwise 30 uploads at once would leave most previews to the first visitor.
 - If all variants are `lazy`, only the header was read. A damaged image is then noticed at the first request of a variant.
 
 ### Both
@@ -279,11 +308,21 @@ A table in this crate: name for the config, MIME type, extension, signature. Ima
 ## 6. Generating a variant
 
 1. **One generation for all.** A map from object and file name to the running task. Whoever finds an entry waits for the same result. Loading `_meta` is a part of the task, unless the request already has it.
-2. Look for the file once more. A slow answer that there is none can be older than the end of another generation, and then all the work would be done twice.
-3. Take memory for the original, section 7, and read `_orig` completely.
-4. `ImageProcessor::process` with this one output.
-5. Give the encoded bytes to everyone who waits, and write them to the storage at the same time, for at most `image_storage_timeout`. Nobody waits for the write, and if it fails, it is only logged.
-6. Remove the entry from the map after the write, so that a request in between does not start again.
+2. **Wait in the line,** see below.
+3. Look for the file once more. A slow answer that there is none can be older than the end of another generation, and then all the work would be done twice.
+4. Take memory for the whole original, section 7, and read `_orig` completely.
+5. `ImageProcessor::process_at` with this one output.
+6. Give the encoded bytes to everyone who waits, and write them to the storage at the same time, for at most `image_storage_timeout`. Nobody waits for the write, and if it fails, it is only logged.
+7. Remove the entry from the map after the write, so that a request in between does not start again.
+
+**The line.** A page with 60 new images asks for all of them at once, and browsers do not repeat an `<img>` after a 503.
+
+- Who waits in the line holds nothing: no memory, no original, no place in the queue of `moxyd_image`. So it cannot block anything, and may be long: `max_waiting_variants`. Beyond that it is `Busy` at once.
+- First come, first served: a turn, then a place in the queue of `moxyd_image` (`ImageProcessor::place`), then memory. There are `max_jobs + 1` turns, so the next original is already read while an image is processed.
+- If `moxyd_image` is `Busy` all the same, because uploads took its memory, the generation waits again, up to 5 attempts in total.
+- A request waits at most `variant_wait`, then it is `Busy`. The generation itself goes on.
+
+**Rules**
 
 - It is a task of `Core` and **goes on if all clients go away**: the work is almost done, and the next request needs it.
 - An error goes to all who wait. It is not remembered, the next request tries again.
@@ -295,13 +334,16 @@ A table in this crate: name for the config, MIME type, extension, signature. Ima
 | What | Limit |
 |---|---|
 | Decoded pixels and encoded results | `image_processing.max_memory`, in `moxyd_image` |
-| Encoded sources: images being uploaded, originals read for variants | `source_memory` |
-| Files | One part of a multipart upload each, in `moxyd_storage` |
+| Images being uploaded | `upload_memory` |
+| Originals read for variants | `source_memory` |
+| Files being uploaded | `file_uploads` × one part of a multipart upload (5 MiB), in `moxyd_storage` |
 
-- `source_memory` is a semaphore. The permit is attached to the bytes and is returned when the last copy is dropped, never earlier, as in `moxyd_image`.
+- Two limits for images, so that uploads can never stop anyone from reading: 13 clients that announce 20 MiB each and then send nothing take all of `upload_memory`.
+- Both are semaphores. The permit is attached to the bytes and is returned when the last copy is dropped, never earlier, as in `moxyd_image`.
 - If the size is known (`Content-Length`, or the size of `_orig`), all of it is taken at once. Otherwise it grows with the data, in steps of 256 KiB, or by what is left if that is enough for the data at hand.
-- **Nobody waits for it.** If it is not enough, the request fails with `Busy`. Many uploads that wait for each other while holding a part could never finish.
-- `source_memory` must be at least the largest `images.max_size`, otherwise such an image could never be uploaded. `Core::new` checks this.
+- **No upload waits for it.** If it is not enough, the upload fails with `Busy`. Many uploads that wait for each other while holding a part could never finish.
+- A generation waits, because it takes the memory of the whole original at once and holds none before.
+- Both must be at least the largest `images.max_size`, otherwise such an image could never be uploaded or read. `Core::new` checks this.
 
 ## 8. `_meta`
 
@@ -337,10 +379,11 @@ JSON, encrypted like every other file if the bucket is:
 | `TooLarge` | Size or pixels above the limit |
 | `TypeNotAllowed` | Type is not in `allow`, or not an image. Also content that `moxyd_storage` reserves |
 | `InvalidImage` | Cannot be decoded |
+| `AlreadyUsed` | The write token was used, and there is no answer to repeat |
 | `RangeNotSatisfiable { size }` | From `moxyd_storage` |
 | `Timeout` | The client was too slow |
 | `Input` | The body of the client failed, usually because it went away |
-| `Busy` | Memory or the image queue is full, or `shutdown` was called |
+| `Busy` | Memory or the image queue is full, an upload with the same token is running, or `shutdown` was called |
 | `Encode(source)` | An image could not be encoded |
 | `Storage(source)` | The storage failed, or a file is damaged |
 
@@ -348,7 +391,7 @@ JSON, encrypted like every other file if the bucket is:
 
 ## 10. Shutdown
 
-`shutdown` refuses new uploads and generations with `Busy`, waits for running tasks up to `timeout`, and logs how many were stopped. Reads of existing files are not tasks and are the responsibility of the proxy.
+`shutdown` refuses new uploads and generations with `Busy`, also those that wait in the line, waits for running tasks up to `timeout`, and logs how many were stopped. Reads of existing files are not tasks and are the responsibility of the proxy.
 
 ## 11. Changes in other crates
 
@@ -368,14 +411,14 @@ src/
   config/      CoreConfig and its types
   error/
   generate/    section 6: running tasks, waiting
-  memory/      source_memory, bytes with a permit
+  memory/      upload_memory and source_memory, bytes with a permit
   meta/        section 8
   original/    reading without credentials, for `export`
   read/        Found, Read, ETag, choice of the format
   store/       moxyd_storage with our errors, log and time limit
   tasks/       uploads and generations that outlive a client
   types/       table of file types
-  upload/      files, images
+  upload/      files, images, tokens that work once
   tests/       section 13
 tests/
   memory.rs    slow storage, with a counting allocator
@@ -392,7 +435,10 @@ With a filesystem storage in a temporary folder, a storage that can be made slow
 - **Formats:** the table of source formats × `accepted` × lists; `etag()` is `None` exactly when the choice depends on the source; WebP above 16383 pixels.
 - **A heavy variant:** `small` and a full-size `full` with `[webp, jpeg]`, both `sync`, and a low `max_job_memory` that only JPEG fits. The upload stores `small` and `full.jpeg`, and its response lists no `webp` for `full`. `full` with `Accept: image/webp` returns the stored JPEG without reading `_orig`; `full.webp` is `NotFound`. With a higher limit after a restart, the same object is served as WebP.
 - **Upload:** limits to the byte, with and without an announced size; a lower limit in the token; types; a client that goes away before and after the last byte; a failure of each write; nothing or everything is left.
+- **Tokens that work once:** repeated after success, by another process too, without reading the body or writing anything; after a broken connection, a failed write and a lost answer; 20 uploads at once and two processes leave one object; a crash between using the token and `_meta`. A token without `once` stores something every time.
 - **One generation:** 100 requests at once decode once. All of them go away: the variant is stored. An error reaches all, and the next request tries again.
+- **The line:** 60 requests for 60 missing variants with a small queue are all answered. 30 uploads at once: a moment later all variants are stored. More than `max_waiting_variants`, and longer than `variant_wait`, are `Busy`.
+- **Uploads do not block reading:** uploads that announce all of `upload_memory` and send nothing, and a missing variant in another bucket.
 - **Slow storage:** writes take 10 seconds, many uploads at once. Memory stays below the limits, the rest gets `Busy`, and everything works again afterwards. Measured with a counting allocator, as in `moxyd_image`.
 - **Shutdown:** waits for a running generation, refuses a new one, stops at the timeout.
 - **`_meta`:** a stored sample must always be readable; one of another object is refused.

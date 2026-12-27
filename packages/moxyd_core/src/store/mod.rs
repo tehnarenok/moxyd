@@ -7,7 +7,7 @@ use std::{future::Future, io, ops::RangeBounds, time::Duration};
 
 use bytes::Bytes;
 use futures::{Stream, StreamExt, TryStreamExt, stream::BoxStream};
-use moxyd_storage::{ObjectId, ObjectKey, Storage};
+use moxyd_storage::{ObjectId, ObjectKey, Storage, TokenName, TokenUse};
 use tokio::time::timeout;
 
 use crate::error::{BoxError, Error, Result};
@@ -42,10 +42,11 @@ impl Store {
     }
 
     pub async fn check(&self) -> Result<()> {
-        self.storage.check().await.map_err(|err| {
-            tracing::error!(error = &err as &dyn std::error::Error, "check failed");
-            Error::Storage(std::sync::Arc::new(err))
-        })
+        self.storage.check().await.map_err(check_failed)
+    }
+
+    pub async fn prepare(&self) -> Result<()> {
+        self.storage.prepare().await.map_err(check_failed)
     }
 
     pub async fn read(&self, key: &ObjectKey, range: impl RangeBounds<u64>) -> Result<StoredFile> {
@@ -107,6 +108,18 @@ impl Store {
 
         let written = self.storage.write(key, body).await;
         written.map(drop).map_err(|err| self.convert(key, err))
+    }
+
+    /// See [`Storage::token_use`].
+    pub async fn token_use(&self, bucket: &str, token: &TokenName) -> Result<TokenUse> {
+        let used = self.storage.token_use(bucket, token).await;
+        used.map_err(token_failed)
+    }
+
+    /// See [`Storage::use_token`].
+    pub async fn use_token(&self, object: &ObjectId, token: &TokenName) -> Result<bool> {
+        let used = self.storage.use_token(object, token).await;
+        used.map_err(token_failed)
     }
 
     /// Removes what an upload left behind. A failure is only logged: without
@@ -171,6 +184,17 @@ impl Store {
             err => self.failed(key, err),
         }
     }
+}
+
+fn check_failed(err: moxyd_storage::Error) -> Error {
+    tracing::error!(error = &err as &dyn std::error::Error, "check failed");
+    Error::Storage(std::sync::Arc::new(err))
+}
+
+fn token_failed(err: moxyd_storage::Error) -> Error {
+    let error = &err as &dyn std::error::Error;
+    tracing::error!(error, "the storage failed for a write token");
+    Error::Storage(std::sync::Arc::new(err))
 }
 
 fn storage_failed(key: &ObjectKey, err: impl Into<BoxError>) -> Error {

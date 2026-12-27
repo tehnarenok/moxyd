@@ -79,6 +79,11 @@ impl SecretKey {
         Self(Zeroizing::new(bytes.into()))
     }
 
+    /// For comparing two configs, not for checking what somebody has sent.
+    pub fn is_same(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+
     pub(crate) fn as_bytes(&self) -> &[u8] {
         &self.0
     }

@@ -1,6 +1,6 @@
 use bytes::BytesMut;
 use futures::{StreamExt, stream};
-use moxyd_storage::{ObjectId, Part};
+use moxyd_storage::{ObjectId, Part, TokenName};
 
 use super::{Input, MediaInfo, Uploaded};
 use crate::{
@@ -18,8 +18,13 @@ impl Inner {
         &self,
         object: ObjectId,
         files: &Files,
+        token: Option<&TokenName>,
         mut input: Input,
     ) -> Result<Uploaded> {
+        // Before the body is read. Nobody waits: a slow client could hold up all
+        // the others.
+        let _permit = self.file_uploads.try_acquire().map_err(|_| Error::Busy)?;
+
         let mut head = BytesMut::new();
         while head.len() < HEAD_LEN
             && let Some(bytes) = input.next().await?
@@ -37,7 +42,7 @@ impl Inner {
 
         let (size, hash) = input.finish();
         let meta = Meta::new(&object, content_type, size, hash, Media::Files);
-        if let Err(err) = self.write_meta(&object, &meta).await {
+        if let Err(err) = self.finish(&object, &meta, token).await {
             self.store.clean_up(&object).await;
             return Err(err);
         }
@@ -48,6 +53,7 @@ impl Inner {
             size,
             serves_orig: true,
             info: MediaInfo::File,
+            repeated: None,
         })
     }
 }

@@ -3,6 +3,7 @@
 
 use std::{fmt, marker::PhantomData};
 
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{
     Deserialize, Deserializer, Serialize,
     de::{MapAccess, Visitor, value::MapAccessDeserializer},
@@ -20,8 +21,27 @@ const ANY: &str = "*";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Payload {
     Read(Vec<Grant>),
-    Write(Upload),
+    /// With `None` it can be used until it expires.
+    Write(Upload, Option<Once>),
     Delete(Deletion),
+}
+
+/// Makes a write token unique, so that it can be recognized when it comes again.
+/// Without it, two tokens of the same second would be identical.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Once([u8; 16]);
+
+impl Once {
+    pub fn generate() -> crate::Result<Self> {
+        let mut bytes = [0; 16];
+        getrandom::fill(&mut bytes).map_err(|_| crate::Error::Random)?;
+        Ok(Self(bytes))
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        let bytes = URL_SAFE_NO_PAD.decode(text).ok()?;
+        bytes.try_into().ok().map(Self)
+    }
 }
 
 /// Bucket, tenant and value, in the order of the URL.
@@ -45,11 +65,17 @@ struct Write {
     #[serde(default, deserialize_with = "not_null")]
     #[serde(skip_serializing_if = "Option::is_none")]
     max_size: Option<u64>,
+    /// 16 random bytes in base64url.
+    #[serde(default, deserialize_with = "not_null")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    once: Option<String>,
 }
 
 /// `null` is not the same as an absent field, it is a mistake.
-fn not_null<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D::Error> {
-    u64::deserialize(deserializer).map(Some)
+fn not_null<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
 }
 
 /// Accepts only a JSON object. Derived code alone would also take the fields as
@@ -89,10 +115,11 @@ impl Payload {
                     .map(|grant| to_area(&grant.bucket, &grant.scope))
                     .collect(),
             ),
-            Self::Write(upload) => Json::Write(Object(Write {
+            Self::Write(upload, once) => Json::Write(Object(Write {
                 to: to_area(&upload.bucket, &upload.scope),
                 r#type: media_name(upload.media).into(),
                 max_size: upload.max_size,
+                once: once.as_ref().map(|once| URL_SAFE_NO_PAD.encode(once.0)),
             })),
             Self::Delete(area) => Json::Delete(to_area(&area.bucket, &area.scope)),
         };
@@ -118,12 +145,17 @@ impl Payload {
                 if write.max_size == Some(0) {
                     return None;
                 }
-                Self::Write(Upload {
+                let once = match write.once {
+                    None => None,
+                    Some(text) => Some(Once::parse(&text)?),
+                };
+                let upload = Upload {
                     bucket,
                     scope,
                     media: parse_media(&write.r#type)?,
                     max_size: write.max_size,
-                })
+                };
+                Self::Write(upload, once)
             }
             Json::Delete(area) => {
                 let (bucket, scope) = from_area(&area)?;
@@ -222,14 +254,20 @@ mod tests {
                     (Some(1), r#","max_size":1"#),
                     (Some(u64::MAX), r#","max_size":18446744073709551615"#),
                 ] {
-                    let write = Payload::Write(Upload {
-                        bucket: bucket.clone(),
-                        scope: scope.clone(),
-                        media,
-                        max_size,
-                    });
-                    let json = format!(r#"{{"write":{{"to":{area},"type":"{name}"{size}}}}}"#);
-                    check(write, json, is_exact);
+                    for (once, text) in [
+                        (None, ""),
+                        (Some(Once([0; 16])), r#","once":"AAAAAAAAAAAAAAAAAAAAAA""#),
+                    ] {
+                        let upload = Upload {
+                            bucket: bucket.clone(),
+                            scope: scope.clone(),
+                            media,
+                            max_size,
+                        };
+                        let fields = format!(r#""to":{area},"type":"{name}"{size}{text}"#);
+                        let json = format!(r#"{{"write":{{{fields}}}}}"#);
+                        check(Payload::Write(upload, once), json, is_exact);
+                    }
                 }
             }
         }
@@ -319,6 +357,16 @@ mod tests {
             r#""to":["b"],"type":"files","max_size":18446744073709551616"#,
             r#""to":["b"],"type":"files","max_size":1,"max_size":1"#,
             r#""to":["b"],"type":"files","min_size":1"#,
+            // Not 16 bytes, with padding, not base64url, another end of the last
+            // byte.
+            r#""to":["b"],"type":"files","once":"""#,
+            r#""to":["b"],"type":"files","once":"AAAAAAAAAAAAAAAAAAAA""#,
+            r#""to":["b"],"type":"files","once":"AAAAAAAAAAAAAAAAAAAAAAAA""#,
+            r#""to":["b"],"type":"files","once":"AAAAAAAAAAAAAAAAAAAAAA==""#,
+            r#""to":["b"],"type":"files","once":"AAAAAAAAAAAAAAAAAAAA+A""#,
+            r#""to":["b"],"type":"files","once":"AAAAAAAAAAAAAAAAAAAAAB""#,
+            r#""to":["b"],"type":"files","once":null"#,
+            r#""to":["b"],"type":"files","once":true"#,
             // The names of an area are not repeated.
             r#""bucket":"b","type":"files""#,
         ] {

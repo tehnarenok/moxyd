@@ -15,7 +15,9 @@ mod transform;
 pub use config::{Aspect, Background, Fit, Limits, Position, Quality, TransformConfig};
 pub use error::{BoxError, Error, Result};
 pub use formats::{ImageInfo, OutputFormat, SourceFormat, detect, probe};
-pub use processor::{ImageProcessor, Job, Output, Processed, ProcessedImage, fingerprint, plan};
+pub use processor::{
+    ImageProcessor, Job, Output, Place, Processed, ProcessedImage, fingerprint, plan,
+};
 
 /// For the benchmarks and the memory test. Not part of the API.
 #[cfg(feature = "internals")]

@@ -453,7 +453,11 @@ async fn busy_without_waiting() {
     let env = Env::new();
     let images = area(USER, MediaType::Images);
     // Everything except 100 KiB is taken.
-    let rest = env.core.inner.memory.buffer(Some((8 << 20) - 102_400));
+    let rest = env
+        .core
+        .inner
+        .upload_memory
+        .buffer(Some((8 << 20) - 102_400));
     let result = env.upload(&images, png(1000, 500)).await;
     assert!(matches!(result, Err(Error::Busy)));
     let body = parts(png(1000, 500), 1000);
@@ -467,14 +471,14 @@ async fn busy_without_waiting() {
     env.upload(&images, png(1000, 500)).await.unwrap();
 }
 
-/// `source_memory` is enough for every image that `max_size` allows, whether its
+/// `upload_memory` is enough for every image that `max_size` allows, whether its
 /// size is announced or not.
 #[tokio::test]
 async fn an_unknown_size_needs_no_more_memory() {
     let env = Env::with(|config| {
         // Not a multiple of the steps in which the memory grows.
         let limit = 1000 << 10;
-        config.limits.source_memory = limit;
+        config.limits.upload_memory = limit;
         let images = config.buckets.get_mut(BUCKET).unwrap().images.as_mut();
         images.unwrap().max_size = limit;
     });
@@ -484,6 +488,89 @@ async fn an_unknown_size_needs_no_more_memory() {
     env.wait_until_idle().await;
     let result = env.upload_stream(&area, None, parts(image, 1000)).await;
     assert!(result.is_ok(), "{result:?}");
+}
+
+/// Many slow uploads do not stop anyone from reading.
+#[tokio::test]
+async fn uploads_do_not_take_the_memory_of_reading() {
+    let env = Env::new();
+    let images = area(USER, MediaType::Images);
+    let object = env.upload(&images, png(50, 50)).await.unwrap().object;
+    let slow = || {
+        let start = stream::iter([Ok(Bytes::from_static(b"abc"))]);
+        start.chain(stream::pending())
+    };
+    let uploads = futures::future::join_all(
+        (0..20).map(|_| env.upload_stream(&images, Some(MAX_IMAGE), slow())),
+    );
+    let read = async {
+        tokio::time::sleep(ms(200)).await;
+        let result = env.upload(&images, png(50, 50)).await;
+        assert!(matches!(result, Err(Error::Busy)), "{result:?}");
+        env.read(&object, "lazy.webp", &[]).await.unwrap();
+    };
+    tokio::select! {
+        _ = uploads => panic!("the uploads never end"),
+        () = read => {}
+    }
+}
+
+#[tokio::test]
+async fn a_limit_for_uploads_of_files() {
+    let env = Env::with(|config| config.limits.file_uploads = 2);
+    let files = area(USER, MediaType::Files);
+    let (end, ended) = futures::channel::oneshot::channel::<()>();
+    let slow = stream::once(async move {
+        let _ = ended.await;
+        Ok(Bytes::from_static(b"end"))
+    });
+    let endless = env.upload_stream(&files, None, stream::pending());
+    let slow = env.upload_stream(&files, None, slow);
+    let others = async {
+        tokio::time::sleep(ms(100)).await;
+        let result = env.upload(&files, "text").await;
+        assert!(matches!(result, Err(Error::Busy)), "{result:?}");
+        // Images have their own limit.
+        let images = area(USER, MediaType::Images);
+        env.upload(&images, png(50, 50)).await.unwrap();
+        end.send(()).unwrap();
+        // Its place is free a moment later.
+        let mut result = env.upload(&files, "text").await;
+        for _ in 0..100 {
+            if !matches!(result, Err(Error::Busy)) {
+                break;
+            }
+            tokio::time::sleep(ms(50)).await;
+            result = env.upload(&files, "text").await;
+        }
+        result.unwrap();
+    };
+    let slow_and_others = futures::future::join(slow, others);
+    tokio::select! {
+        _ = endless => panic!("it never ends"),
+        (slow, ()) = slow_and_others => { slow.unwrap(); }
+    }
+}
+
+/// Too much to do at the upload: everything is made a moment later.
+#[tokio::test(flavor = "multi_thread")]
+async fn variants_that_were_left_out() {
+    let env = Env::with(|config| {
+        config.image_limits.max_queue = 1;
+        config.limits.upload_memory = 64 << 20;
+        config.limits.source_memory = MAX_IMAGE;
+    });
+    let area = area(USER, MediaType::Images);
+    let uploads = (0..30).map(|_| env.upload(&area, png(500, 500)));
+    for uploaded in futures::future::join_all(uploads).await {
+        uploaded.unwrap();
+    }
+    env.wait_until_idle().await;
+    let expected = ["_meta", "_orig", "all.png", "all.webp", "first.webp"];
+    let names = names(&env);
+    for name in expected {
+        assert_eq!(names.iter().filter(|other| *other == name).count(), 30);
+    }
 }
 
 #[tokio::test]

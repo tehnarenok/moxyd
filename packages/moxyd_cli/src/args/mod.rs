@@ -75,6 +75,41 @@ pub enum ConfigCommand {
         #[command(flatten)]
         config: ConfigArgs,
     },
+    /// Print the config of a backend, for `moxyd_sdk`. It has no secret
+    Sdk {
+        /// Name of the backend in `issuers`
+        issuer: String,
+        /// Id of the key of the backend. Needed if the issuer has more than one
+        #[arg(long, value_name = "ID")]
+        key: Option<String>,
+        /// Variables do not have to be set
+        #[arg(long)]
+        no_env: bool,
+        #[command(flatten)]
+        config: ConfigArgs,
+    },
+    /// Print what a new config breaks for a running installation
+    Diff {
+        /// Config file that is in use, `-` for stdin
+        old: PathBuf,
+        /// Config file that will replace it, `-` for stdin
+        new: PathBuf,
+        /// Exit with 1 if there is such a change
+        #[arg(long, value_name = "LEVEL", default_value = "error")]
+        fail_on: FailOn,
+        /// Variables do not have to be set
+        #[arg(long)]
+        no_env: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum FailOn {
+    /// Something stops working, or cannot be taken back
+    Error,
+    /// Any change that is printed
+    Warn,
+    Never,
 }
 
 #[derive(Debug, Subcommand)]
@@ -105,7 +140,7 @@ pub enum TokenCommand {
         #[command(flatten)]
         sign: SignArgs,
     },
-    /// Print a token for uploads
+    /// Print a token for one upload
     Write {
         /// Such as `family` or `my-bucket/users/123`
         area: Area,
@@ -118,6 +153,9 @@ pub enum TokenCommand {
         /// Print the complete URL for the upload
         #[arg(long)]
         url: bool,
+        /// Can be used for any number of uploads until it expires
+        #[arg(long)]
+        many: bool,
         #[command(flatten)]
         sign: SignArgs,
     },

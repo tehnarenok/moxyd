@@ -67,6 +67,46 @@ fn tokens_work() {
 }
 
 #[test]
+fn tokens_for_one_upload() {
+    let env = Env::new();
+    let server = env.serve();
+    let url = env.token(&["write", "family", "files", "--url"]);
+    let first = server.upload(&url, PDF);
+    // Also if the body is another one. It is not stored.
+    let again = server.request("POST", &url, "", b"other");
+    assert_eq!(again.status, 200);
+    let again: serde_json::Value = serde_json::from_slice(&again.body).unwrap();
+    assert_eq!(again, first);
+
+    // The first upload did not finish.
+    let url = env.token(&["write", "family", "files", "--url"]);
+    let (signed, _) = url
+        .split_once("token=")
+        .unwrap()
+        .1
+        .rsplit_once('.')
+        .unwrap();
+    let day = signed.split('.').nth(3).unwrap().parse::<u64>().unwrap() / 86_400;
+    let used = env.path("storage/moxyd_used");
+    assert_eq!(files(&used).len(), 1);
+    server.upload(&url, PDF);
+    let (name, _) = files(&used)
+        .into_iter()
+        .find(|(_, id)| id != first["id"].as_str().unwrap().as_bytes())
+        .unwrap();
+    assert!(name.starts_with(&format!("{day}/")), "{name}");
+    std::fs::write(used.join(name), "").unwrap();
+    let answer = server.request("POST", &url, "", PDF);
+    assert_eq!(answer.status, 409);
+    let answer = String::from_utf8(answer.body).unwrap();
+    assert!(answer.contains("\"already_used\""), "{answer}");
+
+    let url = env.token(&["write", "family", "files", "--many", "--url"]);
+    let ids = [(); 2].map(|()| server.upload(&url, PDF)["id"].clone());
+    assert_ne!(ids[0], ids[1]);
+}
+
+#[test]
 fn mistakes() {
     let env = Env::new();
     let object = |area: &str| format!("{BASE}/moxyd/{area}/files/{ID}/_orig");
@@ -99,7 +139,7 @@ fn mistakes() {
         (&["read", "my-bucket/public/1"], "has no values"),
         (
             &["read", "family", "--key", "other-1"],
-            "do not allow to read `family`",
+            "do not allow `read` for `family`",
         ),
         (&["read", "family/*", "--key", "other-1"], "`any_param`"),
         (
@@ -117,7 +157,7 @@ fn mistakes() {
         ),
         (
             &["write", "my-bucket", "files", "--key", "other-1"],
-            "do not allow to write",
+            "do not allow `write` for",
         ),
         (
             &["write", "family", "files", "--max-size", "0"],
@@ -129,7 +169,11 @@ fn mistakes() {
         ),
         (
             &["url", &family, "--key", "other-1"],
-            "do not allow to read",
+            "do not allow `read_url` for",
+        ),
+        (
+            &["write", "family", "files", "--many", "--key", "other-1"],
+            "do not allow `write_many` for",
         ),
         (&["url", &value], "`x` is not a valid `user_id`"),
         (&["url", &images], "`images` are not enabled"),

@@ -5,7 +5,7 @@ mod syntax;
 
 use std::collections::HashSet;
 
-use moxyd_auth::Urls;
+use moxyd_auth::{Op, Urls};
 use moxyd_core::Parameter;
 use moxyd_image::SourceFormat;
 use moxyd_proxy::Cors;
@@ -61,12 +61,21 @@ fn timeouts(config: &raw::Config, problems: &mut Problems) {
         ("limits.upload_idle_timeout", limits.upload_idle_timeout),
         ("limits.image_upload_timeout", limits.image_upload_timeout),
         ("limits.image_storage_timeout", limits.image_storage_timeout),
+        ("limits.variant_wait", limits.variant_wait),
         (
             "image_processing.queue_timeout",
             Some(config.image_processing.queue_timeout),
         ),
     ] {
         if timeout.is_some_and(|timeout| timeout.is_zero()) {
+            problems.add(path, ZERO);
+        }
+    }
+    for (path, count) in [
+        ("limits.file_uploads", limits.file_uploads),
+        ("limits.max_waiting_variants", limits.max_waiting_variants),
+    ] {
+        if count == Some(0) {
             problems.add(path, ZERO);
         }
     }
@@ -151,11 +160,7 @@ fn tenant(
     if let Some(parameter) = &tenant.parameter
         && let Err(err) = Parameter::new(&parameter.name, &parameter.pattern)
     {
-        let reason = match err {
-            moxyd_core::Error::InvalidConfig(reason) => reason,
-            err => err.to_string(),
-        };
-        problems.add(join(path, "parameter.pattern"), reason);
+        problems.add(join(path, "parameter.pattern"), err.to_string());
     }
     if let Some(images) = &tenant.images
         && images.serve_orig.is_some()
@@ -302,11 +307,21 @@ fn storages(config: &raw::Config, expanded: &Expanded, problems: &mut Problems) 
     }
 }
 
-/// Without this, a typo in a rule would only show as a 403.
+/// Without this, a typo in a rule would only show as a 403, and deletion would
+/// seem to be allowed.
 fn issuers(config: &raw::Config, expanded: &Expanded, problems: &mut Problems) {
+    for name in &config.delete_lifetimes {
+        let path = format!("issuers.{name}.max_lifetime.delete");
+        problems.add(path, NOT_IMPLEMENTED);
+    }
     for issuer in &config.issuers.0 {
         for (i, rule) in issuer.allow.iter().enumerate() {
             let path = format!("issuers.{}.allow[{i}]", issuer.name);
+            for (i, op) in rule.ops.iter().enumerate() {
+                if *op == Op::Delete {
+                    problems.add(format!("{path}.ops[{i}]"), NOT_IMPLEMENTED);
+                }
+            }
             let Some(bucket) = config.buckets.get(&rule.bucket) else {
                 let path = join(&path, "bucket");
                 let message = format!(

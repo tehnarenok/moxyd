@@ -8,7 +8,9 @@ mod payload;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 
-pub use self::payload::Payload;
+pub use self::payload::{Once, Payload};
+use sha2::{Digest, Sha256};
+
 use crate::{
     error::{Error, Result},
     keys::{DerivedKey, parse_unix},
@@ -77,6 +79,12 @@ impl<'a> Unverified<'a> {
                 .decode(signature)
                 .map_err(|_| Error::Malformed("the signature is not base64url"))?,
         })
+    }
+
+    /// Names the token. Not of the signature too: there must be one name for what
+    /// was signed.
+    pub fn hash(&self) -> [u8; 32] {
+        Sha256::digest(self.signed).into()
     }
 
     /// `None` if the signature is wrong. The payload is decoded only after it

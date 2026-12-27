@@ -6,15 +6,15 @@ use std::{
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 
-use moxyd_types::MediaType;
+use moxyd_types::{MediaType, ObjectId};
 
 use crate::{
-    access::{Deletion, Grant, Target, Upload},
+    access::{Deletion, Grant, OnceToken, Target, Upload},
     config::{Issuer, Op},
     error::{Error, Result},
     keys::{DAY_SECS, DayKeys, KEY_ID_RULE, Secret, UnixDay, is_key_id, parse_unix, unix_secs},
     token::{Payload, Unverified},
-    url::{ObjectPath, SignedParams, UrlName},
+    url::{Form, ObjectPath, SignedParams, UrlName, signed_exists, signed_text, validate_object},
 };
 
 /// How far the clock of an issuer may be ahead.
@@ -58,6 +58,7 @@ pub struct ReadAccess {
 pub struct WriteAccess {
     verified: Verified,
     upload: Upload,
+    once: Option<OnceToken>,
 }
 
 /// From a verified delete token.
@@ -75,6 +76,14 @@ pub struct UrlAccess {
     path: ObjectPath,
 }
 
+/// From a verified signature with `for=exists`. Allows only to ask whether the
+/// object that was verified exists.
+#[derive(Clone, Debug)]
+pub struct ExistsAccess {
+    verified: Verified,
+    object: ObjectId,
+}
+
 macro_rules! common_methods {
     ($($access:ty),*) => {$(
         impl $access {
@@ -89,7 +98,13 @@ macro_rules! common_methods {
         }
     )*};
 }
-common_methods!(ReadAccess, WriteAccess, DeleteAccess, UrlAccess);
+common_methods!(
+    ReadAccess,
+    WriteAccess,
+    DeleteAccess,
+    UrlAccess,
+    ExistsAccess
+);
 
 impl ReadAccess {
     /// Whether one grant of the token and one rule of the issuer cover the
@@ -107,7 +122,21 @@ impl WriteAccess {
         self.upload.media == media
             && self.upload.bucket == target.bucket
             && self.upload.scope.covers(target.tenant)
-            && self.verified.issuer.allows(Op::Write, target, false)
+            && self.verified.issuer.allows(self.op(), target, false)
+    }
+
+    /// What the issuer needs for this token.
+    fn op(&self) -> Op {
+        match self.once {
+            Some(_) => Op::Write,
+            None => Op::WriteMany,
+        }
+    }
+
+    /// The caller has to make sure that such a token is used only once. `None`
+    /// if it can be used until it expires.
+    pub fn once(&self) -> Option<OnceToken> {
+        self.once
     }
 
     /// Can only lower the limit in the config. `None` if the token has none.
@@ -129,7 +158,18 @@ impl UrlAccess {
     pub fn allowed(&self) -> bool {
         self.verified
             .issuer
-            .allows(Op::Read, &self.path.target(), false)
+            .allows(Op::ReadUrl, &self.path.target(), false)
+    }
+}
+
+impl ExistsAccess {
+    /// Whether a rule of the issuer covers the object. Who may upload there may
+    /// also ask whether an upload exists.
+    pub fn allowed(&self) -> bool {
+        let target = Target::new(&self.object.bucket, self.object.tenant.as_ref());
+        [Op::Read, Op::ReadUrl, Op::Write, Op::WriteMany]
+            .into_iter()
+            .any(|op| self.verified.issuer.allows(op, &target, false))
     }
 }
 
@@ -193,7 +233,19 @@ impl Verifier {
 
     pub fn write_token(&self, token: &str, now: SystemTime) -> Result<WriteAccess> {
         match self.token(token, now)? {
-            (_, verified, Payload::Write(upload)) => Ok(WriteAccess { verified, upload }),
+            (_, verified, Payload::Write(upload, once)) => Ok(WriteAccess {
+                once: match once {
+                    Some(_) => Some(OnceToken {
+                        day: unix_secs(verified.expires_at)
+                            .div_euclid(DAY_SECS)
+                            .unsigned_abs(),
+                        hash: Unverified::parse(token)?.hash(),
+                    }),
+                    None => None,
+                },
+                verified,
+                upload,
+            }),
             (key, ..) => Err(key.wrong_kind()),
         }
     }
@@ -217,6 +269,30 @@ impl Verifier {
         Some(params.and_then(|params| self.signed_params(path, &params, now)))
     }
 
+    /// The same for asking whether an object exists. Another signature, for a
+    /// URL or for variants, is `Malformed` here.
+    pub fn signed_exists(
+        &self,
+        object: &ObjectId,
+        query: &str,
+        now: SystemTime,
+    ) -> Option<Result<ExistsAccess>> {
+        let params = SignedParams::parse(query)?;
+        Some(params.and_then(|params| {
+            if validate_object(object).is_err() {
+                return Err(Error::Malformed("not the path of a request"));
+            }
+            if params.form != Form::Exists {
+                return Err(Error::Malformed("the signature is not `for=exists`"));
+            }
+            let text = signed_exists(object, params.key, params.iat, params.exp);
+            Ok(ExistsAccess {
+                verified: self.signature(&text, &params, now)?,
+                object: object.clone(),
+            })
+        }))
+    }
+
     fn signed_params(
         &self,
         path: &ObjectPath,
@@ -229,9 +305,25 @@ impl Verifier {
             return Err(Error::Malformed("not the path of a request"));
         }
         // Files have no variants, so this covers them too.
-        if params.all_variants && path.name == UrlName::Orig {
-            return Err(Error::Malformed("`for=variants` does not cover originals"));
-        }
+        let all_variants = match params.form {
+            Form::Name => false,
+            Form::Variants if path.name == UrlName::Orig => {
+                return Err(Error::Malformed("`for=variants` does not cover originals"));
+            }
+            Form::Variants => true,
+            Form::Exists => {
+                return Err(Error::Malformed("`for=exists` does not cover the content"));
+            }
+        };
+        let name = path.signed_name(all_variants);
+        let text = signed_text(&path.object, name, params.key, params.iat, params.exp);
+        Ok(UrlAccess {
+            verified: self.signature(&text, params, now)?,
+            path: path.clone(),
+        })
+    }
+
+    fn signature(&self, text: &str, params: &SignedParams, now: SystemTime) -> Result<Verified> {
         let issued_at = parse_time(params.iat)?;
         let expires_at = parse_time(params.exp)?;
         let sig = URL_SAFE_NO_PAD
@@ -241,17 +333,12 @@ impl Verifier {
         let now = unix_secs(now);
         let key = self.key(params.key)?;
         let day = key.check_day(issued_at, now)?;
-        let message = path.canonical(params.all_variants, params.key, params.iat, params.exp);
-        if !key.day_keys(day, now).url.verify(message.as_bytes(), &sig) {
+        if !key.day_keys(day, now).url.verify(text.as_bytes(), &sig) {
             return Err(key.bad_signature());
         }
 
-        let max = key.issuer.max_lifetime.url;
-        let verified = key.check_times(issued_at, expires_at, max, now)?;
-        Ok(UrlAccess {
-            verified,
-            path: path.clone(),
-        })
+        let max = key.issuer.max_lifetime.read_url;
+        key.check_times(issued_at, expires_at, max, now)
     }
 
     /// Everything except the kind of the token.
@@ -269,7 +356,7 @@ impl Verifier {
         let max = &key.issuer.max_lifetime;
         let max = match &payload {
             Payload::Read(_) => max.read,
-            Payload::Write(_) => max.write,
+            Payload::Write(..) => max.write,
             Payload::Delete(_) => max.delete,
         };
         let verified = key.check_times(token.issued_at, token.expires_at, max, now)?;

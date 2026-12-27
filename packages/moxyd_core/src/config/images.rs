@@ -2,8 +2,6 @@ use std::collections::HashMap;
 
 use moxyd_image::{Output, SourceFormat};
 
-use crate::read::format_name;
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Images {
     /// In bytes.
@@ -21,7 +19,7 @@ impl Images {
         };
         self.variants.get(name).is_some_and(|variant| {
             let mut outputs = variant.outputs.values().flatten();
-            outputs.any(|output| format.is_none_or(|format| format_name(output.format) == format))
+            outputs.any(|output| format.is_none_or(|format| output.format.name() == format))
         })
     }
 }

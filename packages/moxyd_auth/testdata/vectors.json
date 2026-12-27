@@ -60,6 +60,22 @@
       "id": "01a2a995-da60-7000-8000-000000000001",
       "name": "_orig",
       "sig": "bhLRYSQB7f8Gw-d3KGfpa-ViQlPBMPYeewxfaLk2Y5k"
+    },
+    {
+      "bucket": "my-bucket",
+      "tenant": "users",
+      "value": "123",
+      "type": "images",
+      "id": "01a2a995-da60-7000-8000-000000000001",
+      "name": "?",
+      "sig": "sVso4BEEmR9VIPxnEz-hbV_tIHTnPnJg9t_Fvo03H24"
+    },
+    {
+      "bucket": "my-bucket",
+      "type": "files",
+      "id": "01a2a995-da60-7000-8000-000000000001",
+      "name": "?",
+      "sig": "vJD1Wdl_FrOYYtEkkpHsotbZJSLtYKqp9X8jUzjm9Co"
     }
   ],
   "tokens": [
@@ -85,6 +101,18 @@
       "tenant": "users",
       "value": "123",
       "token": "v1.backend-1.1798189200.1798192800.eyJkZWxldGUiOlsibXktYnVja2V0IiwidXNlcnMiLCIxMjMiXX0.oRe5iRpgRoxCeLokwykeVQ4j3NiC4luKkGTAdx9-I08"
+    },
+    {
+      "kind": "write",
+      "bucket": "my-bucket",
+      "tenant": "users",
+      "value": "123",
+      "type": "images",
+      "max_size": 1048576,
+      "once": "AAECAwQFBgcICQoLDA0ODw",
+      "token": "v1.backend-1.1798189200.1798192800.eyJ3cml0ZSI6eyJ0byI6WyJteS1idWNrZXQiLCJ1c2VycyIsIjEyMyJdLCJ0eXBlIjoiaW1hZ2VzIiwibWF4X3NpemUiOjEwNDg1NzYsIm9uY2UiOiJBQUVDQXdRRkJnY0lDUW9MREEwT0R3In19.LG_ZKmvkhlHpp5zzj3mX-QmMPyfaVlhsgTKdCJVSrzg",
+      "used_day": 20812,
+      "used_name": "59bbad6832e92c4ac2597e91969fd54d49ad5e26b72f8f75e92cc54fd90e668f"
     }
   ]
 }

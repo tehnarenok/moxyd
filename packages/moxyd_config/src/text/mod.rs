@@ -1,6 +1,6 @@
 //! From text to a YAML tree without `null` and with all variables replaced.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use yaml_serde::Value;
 
@@ -11,11 +11,23 @@ type Var<'a> = &'a dyn Fn(&str) -> Option<String>;
 /// Paths of the settings with a variable. Messages never quote their values: it
 /// can be the variable of a secret in the wrong setting.
 #[derive(Default)]
-pub struct Expanded(HashSet<String>);
+pub struct Expanded(HashMap<String, Vec<String>>);
 
 impl Expanded {
     pub fn contains(&self, path: &str) -> bool {
-        self.0.contains(path)
+        self.0.contains_key(path)
+    }
+
+    /// Variables of this setting, and of those in it and around it.
+    pub fn names(&self, path: &str) -> impl Iterator<Item = &str> {
+        let is_within = |path: &str, base: &str| {
+            path.strip_prefix(base)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(['.', '[']))
+        };
+        self.0
+            .iter()
+            .filter(move |(other, _)| is_within(other, path) || is_within(path, other))
+            .flat_map(|(_, names)| names.iter().map(String::as_str))
     }
 }
 
@@ -76,10 +88,10 @@ fn prepare(
         Value::Null => problems.add(path, "has no value, set one or remove the setting"),
         Value::Bool(_) | Value::Number(_) => {}
         Value::String(text) => match expand(text, var) {
-            Ok(result) => {
+            Ok((result, names)) => {
                 // Also after `$${`, which does no harm.
                 if result != *text {
-                    expanded.0.insert(path.into());
+                    expanded.0.insert(path.into(), names);
                 }
                 *text = result;
             }
@@ -118,9 +130,10 @@ fn prepare(
 /// Replaces `${NAME}`. The values are not expanded again. `$${` stands for `${`,
 /// any other `$` for itself.
 ///
-/// Returns every problem. They do not quote the text, it could be a secret.
-fn expand(text: &str, var: Var) -> Result<String, Vec<String>> {
+/// Returns the names of the variables too, or every problem. They do not quote the text, it could be a secret.
+fn expand(text: &str, var: Var) -> Result<(String, Vec<String>), Vec<String>> {
     let mut out = String::with_capacity(text.len());
+    let mut names = Vec::new();
     let mut problems = Vec::new();
     let mut rest = text;
 
@@ -142,7 +155,10 @@ fn expand(text: &str, var: Var) -> Result<String, Vec<String>> {
                 continue;
             };
             match var(name) {
-                Some(value) if !value.is_empty() => out.push_str(&value),
+                Some(value) if !value.is_empty() => {
+                    out.push_str(&value);
+                    names.push(name.into());
+                }
                 Some(_) => problems.push(format!("the variable `{name}` is empty")),
                 None => problems.push(format!("the variable `{name}` is not set")),
             }
@@ -155,7 +171,7 @@ fn expand(text: &str, var: Var) -> Result<String, Vec<String>> {
     out.push_str(rest);
 
     match problems.is_empty() {
-        true => Ok(out),
+        true => Ok((out, names)),
         false => Err(problems),
     }
 }
@@ -197,7 +213,7 @@ mod tests {
             ("[0-9]+$", "[0-9]+$"),
             ("$A $ $$ $", "$A $ $$ $"),
         ] {
-            assert_eq!(expand(text, &var).unwrap(), expected, "{text}");
+            assert_eq!(expand(text, &var).unwrap().0, expected, "{text}");
         }
     }
 

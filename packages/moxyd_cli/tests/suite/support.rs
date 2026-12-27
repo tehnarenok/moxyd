@@ -40,8 +40,8 @@ issuers:
   app:
     keys: [{ id: app-1, secret: "${APP_SECRET}" }]
     allow:
-      - { bucket: family, no_tenant: true, any_param: true, ops: [read, write] }
-      - { bucket: my-bucket, no_tenant: true, tenants: [users, public], any_param: true, ops: [read, write] }
+      - { bucket: family, no_tenant: true, any_param: true, ops: [read, read_url, write, write_many] }
+      - { bucket: my-bucket, no_tenant: true, tenants: [users, public], any_param: true, ops: [read, read_url, write, write_many] }
   other:
     keys: [{ id: other-1, secret: "${OTHER_SECRET}" }]
     allow: [{ bucket: family, no_tenant: true, ops: [write] }]
@@ -64,6 +64,17 @@ buckets:
         ttl: 90d
       public: { access: public }
 "#;
+
+/// Both files of the root spec, section 2.
+pub fn examples() -> [String; 2] {
+    let spec = concat!(env!("CARGO_MANIFEST_DIR"), "/../../SPEC.md");
+    let spec = fs::read_to_string(spec).unwrap();
+    let mut blocks = spec.split("```yaml\n").skip(1);
+    [(); 2].map(|()| {
+        let block = blocks.next().unwrap();
+        block.split_once("```").unwrap().0.into()
+    })
+}
 
 pub struct Env {
     pub dir: TempDir,
@@ -98,6 +109,10 @@ impl Env {
 
     pub fn set(&mut self, name: &str, value: &str) {
         self.vars.push((name.into(), value.into()));
+    }
+
+    pub fn unset_all(&mut self) {
+        self.vars.clear();
     }
 
     pub fn path(&self, name: &str) -> PathBuf {

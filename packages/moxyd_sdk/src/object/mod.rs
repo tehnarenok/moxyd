@@ -1,0 +1,159 @@
+//! Where an object is, and its URLs.
+
+use std::{
+    fmt,
+    time::{Duration, SystemTime},
+};
+
+use moxyd_auth::{ObjectUrl, Op, UrlName};
+use moxyd_types::{MediaType, ObjectId};
+use uuid::Uuid;
+
+use crate::{
+    Area,
+    error::{Error, Result},
+};
+
+/// Signed URLs are rounded, so that browsers can cache them. They live up to this
+/// much longer than asked, and moxyd counts it too.
+const URL_STEP: u64 = 3600;
+
+/// Says where an object is, not that it exists. Its id is all that a backend has
+/// to store.
+#[derive(Clone)]
+pub struct Object {
+    pub(crate) area: Area,
+    pub(crate) object: ObjectId,
+}
+
+/// For clients, without a signature. See [`signed`](Self::signed).
+#[derive(Clone)]
+pub struct Url {
+    area: Area,
+    url: ObjectUrl,
+}
+
+impl Object {
+    pub(crate) fn new(area: Area, object: ObjectId) -> Self {
+        Self { area, object }
+    }
+
+    pub fn id(&self) -> Uuid {
+        self.object.id
+    }
+
+    pub fn media(&self) -> MediaType {
+        self.object.media
+    }
+
+    /// With `{variant}`, which the page replaces with a name such as `small`.
+    pub fn template(&self) -> Result<Url> {
+        self.variants()?;
+        self.url(UrlName::Template)
+    }
+
+    /// `small`, or `small.webp` for one format. Without it, moxyd chooses one that
+    /// the browser supports.
+    pub fn variant(&self, name: &str) -> Result<Url> {
+        let (variant, format) = match name.split_once('.') {
+            Some((variant, format)) => (variant, Some(format)),
+            None => (name, None),
+        };
+        let exists = self.variants()?.get(variant).is_some_and(|formats| {
+            format.is_none_or(|format| formats.iter().any(|known| known == format))
+        });
+        match exists {
+            true => self.url(UrlName::Variant(name.into())),
+            false => Err(self.unknown(&format!("there is no variant `{name}`"))),
+        }
+    }
+
+    /// The file as it was uploaded.
+    pub fn orig(&self) -> Result<Url> {
+        if self.object.media == MediaType::Images && !self.area.place().serve_orig {
+            return Err(self.unknown("original images are not served here"));
+        }
+        self.url(UrlName::Orig)
+    }
+
+    /// Asks moxyd. An expired object does not exist.
+    #[cfg(feature = "client")]
+    pub async fn exists(&self) -> Result<bool> {
+        let place = self.area.place();
+        if !crate::request::may_ask(place) {
+            return Err(Error::NotAllowed {
+                op: Op::Read,
+                place: self.area.to_string(),
+            });
+        }
+        self.area.moxyd.exists(&self.object, place).await
+    }
+
+    fn variants(&self) -> Result<&std::collections::BTreeMap<String, Vec<String>>> {
+        match (&self.area.bucket_config().images, self.object.media) {
+            (Some(images), MediaType::Images) => Ok(&images.variants),
+            _ => Err(self.unknown("files have no variants")),
+        }
+    }
+
+    fn url(&self, name: UrlName) -> Result<Url> {
+        Ok(Url {
+            url: self.area.moxyd.urls.build(&self.object, name)?,
+            area: self.area.clone(),
+        })
+    }
+
+    fn unknown(&self, reason: &str) -> Error {
+        Error::UnknownPlace(format!("`{}`: {reason}", self.area))
+    }
+}
+
+impl Url {
+    pub fn as_str(&self) -> &str {
+        self.url.as_str()
+    }
+
+    /// Whoever has the result can read this, without a cookie. Repeated calls
+    /// return the same URL for an hour, and it can live up to an hour longer than
+    /// `lifetime`.
+    ///
+    /// In a public place, this is the URL without a signature: it needs none.
+    pub fn signed(&self, lifetime: Duration) -> Result<String> {
+        if self.area.place().public {
+            return Ok(self.as_str().into());
+        }
+        self.area.check_op(Op::ReadUrl)?;
+        let moxyd = &self.area.moxyd;
+        let max = moxyd.config.max_lifetime.read_url;
+        crate::area::check_lifetime(lifetime, max.map(|max| max.saturating_sub(URL_STEP)))?;
+        Ok(moxyd
+            .signer
+            .sign_url(&self.url, lifetime, SystemTime::now())?)
+    }
+}
+
+impl fmt::Display for Url {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl fmt::Debug for Url {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Url({self})")
+    }
+}
+
+impl PartialEq for Object {
+    fn eq(&self, other: &Self) -> bool {
+        self.object == other.object
+    }
+}
+
+impl Eq for Object {}
+
+impl fmt::Debug for Object {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Object({} in {})", self.object.id, self.area)
+    }
+}
