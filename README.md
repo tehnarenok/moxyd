@@ -11,16 +11,44 @@ A media proxy in front of S3 or a folder. It stores files and images, makes smal
 
 It is made for a private family archive, and small enough for a pet project.
 
-## Try it
+## Install
 
-You need [Rust](https://rustup.rs) and a C compiler.
+With [Homebrew](https://brew.sh), on macOS and Linux:
+
+```sh
+brew install tehnarenok/tap/moxyd
+```
+
+With Docker:
+
+```sh
+mkdir data
+docker run -p 8080:8080 --env-file .env \
+  -v ./moxyd.yaml:/etc/moxyd/moxyd.yaml:ro \
+  -v ./data:/data \
+  ghcr.io/tehnarenok/moxyd
+```
+
+The config needs two changes for the container:
+
+- `server.listen` must be `0.0.0.0:8080`, otherwise nobody can reach it.
+- A storage that is a folder needs `path: /data`. On Linux, moxyd must be allowed to write there: `sudo chown 65532 data`. With S3, leave out `./data`.
+
+`.env` has the variables of the config, such as `EDITOR_SECRET=…`.
+
+Programs for Linux and macOS are in the [releases](https://github.com/tehnarenok/moxyd/releases). Or build it yourself, with [Rust](https://rustup.rs) and a C compiler:
 
 ```sh
 git clone https://github.com/tehnarenok/moxyd
 cd moxyd
 cargo install --locked --path packages/moxyd_cli
+```
 
-cd examples/public-images
+## Try it
+
+```sh
+git clone https://github.com/tehnarenok/moxyd
+cd moxyd/examples/public-images
 mkdir data
 echo "EDITOR_SECRET=$(moxyd key generate)" > .env
 set -a; . ./.env; set +a
@@ -85,7 +113,6 @@ The backend and moxyd share a secret, and never have to talk to each other. For 
 - Deleting: objects with a `ttl` cannot be read after it, but they still take up space.
 - A list of objects. Your backend has to store the ids.
 - Export of metrics. Logs and traces can be exported with OpenTelemetry.
-- A release and a Docker image.
 
 ## Documentation
 
@@ -104,6 +131,13 @@ The backend and moxyd share a secret, and never have to talk to each other. For 
 | [`moxyd_auth`](packages/moxyd_auth/) | Tokens and signed URLs |
 | [`moxyd_config`](packages/moxyd_config/) | The config file |
 | [`moxyd_types`](packages/moxyd_types/) | What the others share |
+
+## Release
+
+1. Raise `version` in `packages/moxyd_cli/Cargo.toml`, run `cargo check`, and push both changed files to `main`.
+2. `git tag v1.2.3 && git push origin v1.2.3`
+
+The [workflow](.github/workflows/release.yml) does the rest: tests, programs, Docker image, release and Homebrew. It needs the secret `HOMEBREW_TAP_TOKEN`, a fine-grained token that can write the contents of `tehnarenok/homebrew-tap`. A tag such as `v1.2.3-rc.1` makes a pre-release, without Homebrew and without `latest`.
 
 ## License
 

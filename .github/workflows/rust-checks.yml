@@ -4,6 +4,7 @@ on:
   pull_request:
     paths: 
       - 'packages/**'
+      - 'examples/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
   push:
@@ -11,17 +12,24 @@ on:
       - 'main'
 
 jobs:
+  format:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check the format
+        run: |
+          cargo fmt --all --check
   clippy_check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Run Clippy
         run: |
-          cargo clippy --workspace --all-targets --all-features
+          cargo clippy --workspace --all-targets --all-features -- -D warnings
   tests:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Run tests
         run: |
           cargo test --workspace --all-features

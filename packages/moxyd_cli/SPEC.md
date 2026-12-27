@@ -410,5 +410,4 @@ Most run the real binary with a filesystem storage in a temporary folder.
 
 - `token delete`, together with deletion.
 - `gc`, `list` and `verify`, v2.
-- A `Dockerfile` and binaries for releases.
 - Reloading the config on SIGHUP.
