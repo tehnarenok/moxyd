@@ -58,12 +58,23 @@ pub struct ImageInfo {
     /// After EXIF orientation, like `height`.
     pub width: u32,
     pub height: u32,
+    /// May be transparent, according to the header.
+    pub alpha: bool,
+    /// Estimated memory of decoding and turning, in bytes. Depends on details
+    /// of the file, so it cannot be calculated from the other fields.
+    pub decode_memory: u64,
+}
+
+impl ImageInfo {
+    /// What `Job::max_pixels` limits.
+    pub fn pixels(&self) -> u64 {
+        u64::from(self.width) * u64::from(self.height)
+    }
 }
 
 /// A source whose header was read.
 pub struct Inspected {
     pub decoder: &'static dyn Decoder,
-    pub header: Header,
     pub info: ImageInfo,
 }
 
@@ -75,6 +86,17 @@ pub struct Header {
     pub orientation: Orientation,
     /// Peak memory of `Decoder::decode`, including the result.
     pub memory: u64,
+}
+
+impl Header {
+    /// Peak memory until the picture is decoded and turned.
+    pub fn decode_memory(&self) -> u64 {
+        let held = self.shape.bytes();
+        self.memory.max(match self.orientation.swaps_sides() {
+            true => held.saturating_mul(2),
+            false => held,
+        })
+    }
 }
 
 pub struct Decoded {
@@ -138,17 +160,15 @@ pub fn inspect(data: &[u8]) -> Result<Inspected> {
         return Err(Error::invalid("the image has no pixels"));
     }
 
-    let (width, height) = header.orientation.apply(header.shape).size();
+    let shape = header.orientation.apply(header.shape);
     let info = ImageInfo {
         format: decoder.format(),
-        width,
-        height,
+        width: shape.width,
+        height: shape.height,
+        alpha: shape.alpha,
+        decode_memory: header.decode_memory(),
     };
-    Ok(Inspected {
-        decoder,
-        header,
-        info,
-    })
+    Ok(Inspected { decoder, info })
 }
 
 /// `pixels` × `bytes`, for constants that are not whole numbers.

@@ -25,6 +25,6 @@ pub use error::{Error, Result};
 pub use keys::{DerivedKey, Purpose, Secret, UnixDay};
 pub use moxyd_types::{MediaType, ObjectId, Tenant};
 pub use signer::Signer;
-pub use url::{Expected, ObjectPath, ObjectUrl, UrlName, Urls};
+pub use url::{Expected, ObjectPath, ObjectUrl, UploadPath, UrlName, Urls};
 pub use uuid::Uuid;
 pub use verifier::{DeleteAccess, ReadAccess, UrlAccess, Verifier, WriteAccess};

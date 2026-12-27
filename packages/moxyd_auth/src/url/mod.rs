@@ -8,13 +8,15 @@ use uuid::Uuid;
 pub(crate) use signed::SignedParams;
 
 use crate::{
-    access::{Scope, Target, TargetTenant, media_name, parse_media},
+    access::{Scope, Target, media_name, parse_media},
     error::{Error, Result},
 };
 
 const TEMPLATE: &str = "{variant}";
-/// Stands for all variants in a signed path. Cannot occur in a real one.
+/// Stands for all variants in a signed text. Not a valid name of one.
 const ALL_VARIANTS: &str = "*";
+/// A valid id where none is needed.
+const ANY_ID: Uuid = Uuid::from_u128(0x7000_8000_0000_0000_0000);
 
 /// Buckets and their `public_url`, the same values as in the config of moxyd.
 #[derive(Clone, Debug)]
@@ -46,6 +48,14 @@ pub enum UrlName {
 pub struct ObjectPath {
     pub object: ObjectId,
     pub name: UrlName,
+}
+
+/// `/<bucket>/<scope>/<type>`, where uploads go. Used like [`ObjectPath`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct UploadPath {
+    pub bucket: String,
+    pub tenant: Option<Tenant>,
+    pub media: MediaType,
 }
 
 /// A checked URL of one object, or a template for its variants. It says where
@@ -124,25 +134,43 @@ impl Urls {
             name,
         };
         path.validate()?;
+        let url = self.join(&object.bucket, &path.after_bucket(path.name.as_str()))?;
+
+        Ok(ObjectUrl { url, path })
+    }
+
+    /// Where to send an upload. Without a token.
+    pub fn build_upload(&self, path: &UploadPath) -> Result<String> {
+        path.validate()?;
+        self.join(&path.bucket, &path.after_bucket())
+    }
+
+    /// The URL of an object without a name, which only tells whether it exists.
+    pub fn build_unnamed(&self, object: &ObjectId) -> Result<String> {
+        validate_object(object)?;
+        self.join(&object.bucket, &unnamed_after_bucket(object))
+    }
+
+    /// `path` starts with a slash.
+    fn join(&self, bucket: &str, path: &str) -> Result<String> {
         let bucket = self
             .buckets
             .iter()
-            .find(|bucket| bucket.name == object.bucket)
+            .find(|known| known.name == bucket)
             .ok_or(Error::InvalidRequest("unknown bucket"))?;
 
-        let url = format!(
-            "{}{}",
-            bucket.public_url,
-            path.after_bucket(path.name.as_str())
-        );
-        // For example `/media` with the tenant `a`, and `/media/a`.
-        if self.locate(&url).map(|(found, _)| &found.name) != Some(&bucket.name) {
+        let url = format!("{}{path}", bucket.public_url);
+        // For example `/media` with the tenant `a`, and `/media/a`. The slash
+        // finds a `public_url` that is equal to the whole URL.
+        let found = self
+            .locate(&format!("{url}/"))
+            .map(|(found, _)| &found.name);
+        if found != Some(&bucket.name) {
             return Err(Error::InvalidRequest(
                 "the `public_url` of another bucket hides this object",
             ));
         }
-
-        Ok(ObjectUrl { url, path })
+        Ok(url)
     }
 
     /// The bucket, and the rest of the URL after the slash.
@@ -219,60 +247,121 @@ impl ObjectPath {
             .ok_or(Error::NotMoxyd)
     }
 
+    /// `/<bucket>/<scope>/<type>/<id>`, an object without a name.
+    pub fn parse_unnamed(path: &str) -> Result<ObjectId> {
+        path.rsplit_once('/')
+            .and_then(|(path, id)| Some((parse_upload(path)?, parse_id(id)?)))
+            .map(|(path, id)| ObjectId {
+                bucket: path.bucket,
+                tenant: path.tenant,
+                media: path.media,
+                id,
+            })
+            .filter(|object| object.validate().is_ok())
+            .ok_or(Error::NotMoxyd)
+    }
+
     /// For tokens, which name only a bucket and a tenant.
     pub fn target(&self) -> Target<'_> {
-        Target {
-            bucket: &self.object.bucket,
-            tenant: self.object.tenant.as_ref().map(|tenant| TargetTenant {
-                name: &tenant.name,
-                value: tenant.value.as_deref(),
-            }),
-        }
+        Target::new(&self.object.bucket, self.object.tenant.as_ref())
     }
 
     /// The fields are public, so a path is not always the result of `parse`.
     pub(crate) fn validate(&self) -> Result<()> {
-        self.object.validate().map_err(|field| {
-            Error::InvalidRequest(match field {
-                InvalidField::Bucket => "invalid bucket name",
-                InvalidField::TenantName => "invalid tenant name",
-                InvalidField::TenantValue => "invalid tenant value",
-                InvalidField::Id => "the id is not a UUIDv7",
-            })
-        })?;
+        validate_object(&self.object)?;
         self.name.validate(self.object.media)
     }
 
-    /// The text that is signed, the same for both sides.
+    /// The text that is signed, the same for both sides: one field per line,
+    /// always in this order. It is a protocol of its own and does not follow the
+    /// URL, so a new structure of URLs does not change any signature.
+    ///
+    /// Unambiguous only for a valid path, whose fields have no line breaks.
     pub(crate) fn canonical(&self, all_variants: bool, key: &str, iat: &str, exp: &str) -> String {
         let name = match all_variants {
             true => ALL_VARIANTS,
             false => self.name.as_str(),
         };
-        let (bucket, path) = (&self.object.bucket, self.after_bucket(name));
-        format!("moxyd/v1/url\n/{bucket}{path}\n{key}\n{iat}\n{exp}")
+        let object = &self.object;
+        let tenant = object.tenant.as_ref();
+        [
+            "moxyd/v1/url",
+            &object.bucket,
+            // Never empty if there is one.
+            tenant.map_or("", |tenant| &tenant.name),
+            tenant
+                .and_then(|tenant| tenant.value.as_deref())
+                .unwrap_or_default(),
+            media_name(object.media),
+            &object.id.hyphenated().to_string(),
+            name,
+            key,
+            iat,
+            exp,
+        ]
+        .join("\n")
     }
 
     /// `[/<tenant>[/<value>]]/<type>/<id>/<name>`
     fn after_bucket(&self, name: &str) -> String {
-        let object = &self.object;
-        let mut path = String::new();
-        let mut push = |segment: &str| {
-            path.push('/');
-            path.push_str(segment);
-        };
-
-        if let Some(tenant) = &object.tenant {
-            push(&tenant.name);
-            if let Some(value) = &tenant.value {
-                push(value);
-            }
-        }
-        push(media_name(object.media));
-        push(&object.id.hyphenated().to_string());
-        push(name);
-        path
+        format!("{}/{name}", unnamed_after_bucket(&self.object))
     }
+}
+
+impl UploadPath {
+    /// `NotMoxyd` if it is not a path for uploads.
+    pub fn parse(path: &str) -> Result<Self> {
+        parse_upload(path).ok_or(Error::NotMoxyd)
+    }
+
+    /// For tokens, which name only a bucket and a tenant.
+    pub fn target(&self) -> Target<'_> {
+        Target::new(&self.bucket, self.tenant.as_ref())
+    }
+
+    fn validate(&self) -> Result<()> {
+        // The rules of an object, with an id that is always valid.
+        validate_object(&ObjectId {
+            bucket: self.bucket.clone(),
+            tenant: self.tenant.clone(),
+            media: self.media,
+            id: ANY_ID,
+        })
+    }
+
+    /// `[/<tenant>[/<value>]]/<type>`
+    fn after_bucket(&self) -> String {
+        area_after_bucket(self.tenant.as_ref(), self.media)
+    }
+}
+
+/// `[/<tenant>[/<value>]]/<type>`
+fn area_after_bucket(tenant: Option<&Tenant>, media: MediaType) -> String {
+    let mut path = String::new();
+    let value = tenant.and_then(|tenant| tenant.value.as_deref());
+    let segments = [tenant.map(|tenant| tenant.name.as_str()), value];
+    for segment in segments.into_iter().flatten().chain([media_name(media)]) {
+        path.push('/');
+        path.push_str(segment);
+    }
+    path
+}
+
+/// `[/<tenant>[/<value>]]/<type>/<id>`
+fn unnamed_after_bucket(object: &ObjectId) -> String {
+    let area = area_after_bucket(object.tenant.as_ref(), object.media);
+    format!("{area}/{}", object.id.hyphenated())
+}
+
+fn validate_object(object: &ObjectId) -> Result<()> {
+    object.validate().map_err(|field| {
+        Error::InvalidRequest(match field {
+            InvalidField::Bucket => "invalid bucket name",
+            InvalidField::TenantName => "invalid tenant name",
+            InvalidField::TenantValue => "invalid tenant value",
+            InvalidField::Id => "the id is not a UUIDv7",
+        })
+    })
 }
 
 impl UrlName {
@@ -296,8 +385,8 @@ impl UrlName {
     }
 }
 
-/// The only parser, for requests and for `Urls`. `path` is what follows the
-/// bucket and a slash.
+/// The parser of objects with a name, for requests and for `Urls`. `path` is
+/// what follows the bucket and a slash.
 fn parse_path(bucket: &str, path: &str) -> Option<ObjectPath> {
     // From the end, because a tenant can be called `images`.
     let mut segments = path.rsplitn(4, '/');
@@ -308,16 +397,7 @@ fn parse_path(bucket: &str, path: &str) -> Option<ObjectPath> {
     };
     let id = parse_id(segments.next()?)?;
     let media = parse_media(segments.next()?)?;
-    let tenant = segments.next().map(|scope| match scope.split_once('/') {
-        Some((name, value)) => Tenant {
-            name: name.into(),
-            value: Some(value.into()),
-        },
-        None => Tenant {
-            name: scope.into(),
-            value: None,
-        },
-    });
+    let tenant = segments.next().map(parse_scope);
 
     let path = ObjectPath {
         object: ObjectId {
@@ -331,6 +411,34 @@ fn parse_path(bucket: &str, path: &str) -> Option<ObjectPath> {
     // Also rejects slashes left in the value.
     path.validate().ok()?;
     Some(path)
+}
+
+/// `/<bucket>/<scope>/<type>`
+fn parse_upload(path: &str) -> Option<UploadPath> {
+    let (bucket, path) = path.strip_prefix('/')?.split_once('/')?;
+    // From the end, like above.
+    let mut segments = path.rsplitn(2, '/');
+    let path = UploadPath {
+        bucket: bucket.into(),
+        media: parse_media(segments.next()?)?,
+        tenant: segments.next().map(parse_scope),
+    };
+    path.validate().ok()?;
+    Some(path)
+}
+
+/// Names still have to be validated.
+fn parse_scope(scope: &str) -> Tenant {
+    match scope.split_once('/') {
+        Some((name, value)) => Tenant {
+            name: name.into(),
+            value: Some(value.into()),
+        },
+        None => Tenant {
+            name: scope.into(),
+            value: None,
+        },
+    }
 }
 
 /// Only the usual form, so that an object has one address.
@@ -373,4 +481,61 @@ fn is_path(path: &str) -> bool {
                 })
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Written out, because the text is a part of the protocol.
+    #[test]
+    fn signed_text() {
+        let path = |tenant: Option<(&str, Option<&str>)>, media, name| ObjectPath {
+            object: ObjectId {
+                bucket: "my-bucket".into(),
+                tenant: tenant.map(|(name, value)| Tenant {
+                    name: name.into(),
+                    value: value.map(Into::into),
+                }),
+                media,
+                id: "01a2a995-da60-7000-8000-000000000001".parse().unwrap(),
+            },
+            name,
+        };
+        let small = || UrlName::Variant("small.webp".into());
+        let user = path(Some(("users", Some("123"))), MediaType::Images, small());
+        let public = path(Some(("public", None)), MediaType::Images, small());
+        let file = path(None, MediaType::Files, UrlName::Orig);
+
+        for (path, all_variants, expected) in [
+            (
+                &user,
+                false,
+                "moxyd/v1/url\nmy-bucket\nusers\n123\nimages\n\
+                 01a2a995-da60-7000-8000-000000000001\nsmall.webp\nkey-1\n10\n20",
+            ),
+            (
+                &user,
+                true,
+                "moxyd/v1/url\nmy-bucket\nusers\n123\nimages\n\
+                 01a2a995-da60-7000-8000-000000000001\n*\nkey-1\n10\n20",
+            ),
+            (
+                &public,
+                false,
+                "moxyd/v1/url\nmy-bucket\npublic\n\nimages\n\
+                 01a2a995-da60-7000-8000-000000000001\nsmall.webp\nkey-1\n10\n20",
+            ),
+            (
+                &file,
+                false,
+                "moxyd/v1/url\nmy-bucket\n\n\nfiles\n\
+                 01a2a995-da60-7000-8000-000000000001\n_orig\nkey-1\n10\n20",
+            ),
+        ] {
+            let text = path.canonical(all_variants, "key-1", "10", "20");
+            assert_eq!(text, expected);
+            assert_eq!(text.split('\n').count(), 10);
+        }
+    }
 }

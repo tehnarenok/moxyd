@@ -1,6 +1,6 @@
 //! What can be accessed, and which scope covers which target.
 
-use moxyd_types::{MediaType, is_name, is_value};
+use moxyd_types::{MediaType, Tenant, is_name, is_value};
 
 use crate::error::{Error, Result};
 
@@ -17,6 +17,18 @@ pub struct TargetTenant<'a> {
     pub name: &'a str,
     /// `None` for a tenant without a parameter.
     pub value: Option<&'a str>,
+}
+
+impl<'a> Target<'a> {
+    pub(crate) fn new(bucket: &'a str, tenant: Option<&'a Tenant>) -> Self {
+        Self {
+            bucket,
+            tenant: tenant.map(|tenant| TargetTenant {
+                name: &tenant.name,
+                value: tenant.value.as_deref(),
+            }),
+        }
+    }
 }
 
 /// Read access.

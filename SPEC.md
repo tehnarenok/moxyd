@@ -333,7 +333,7 @@ A client can report a wrong id or a wrong template to the backend. The backend m
 | `default_sync` | First format in the list |
 | `lazy` | Nothing |
 
-**Format selection.** `formats` maps the source format to an ordered list of outputs; `"*"` covers the rest. The first entry is preferred, the last is the fallback. The proxy returns the first format named **explicitly** in `Accept`. Wildcards such as `image/*` do not count, otherwise browsers would never receive WebP from a list containing JPEG. If nothing matches, it returns the fallback. Formats that cannot hold the size of the image are skipped: WebP is limited to 16383 pixels per side.
+**Format selection.** `formats` maps the source format to an ordered list of outputs; `"*"` covers the rest. The first entry is preferred, the last is the fallback. The proxy returns the first format named **explicitly** in `Accept`. Wildcards such as `image/*` do not count, otherwise browsers would never receive WebP from a list containing JPEG. If nothing matches, it returns the fallback. Formats that do not fit the image are skipped: WebP is limited to 16383 pixels per side, and a large image can need more than `max_job_memory` in one format and not in another. The response of an upload lists only formats that fit.
 
 **Transformations** (size, `aspect`, `fit`, `position`, `background`, `enlarge`, `quality`) and the processing limits are defined in [`packages/moxyd_image/SPEC.md`](packages/moxyd_image/SPEC.md).
 
@@ -442,27 +442,44 @@ https://media.example.com/my-bucket/users/123/images/<id>/{variant}?for=variants
 ```
 
 ```
-sig = base64url(HMAC-SHA256(signing_key("url"),
-      "moxyd/v1/url" \n path \n key \n iat \n exp))
+sig = base64url(HMAC-SHA256(signing_key("url"), text))
 ```
 
-- `path` is only the part that belongs to moxyd: `/<bucket>/<scope>/<type>/<id>/<name>`. The domain and the prefix are not signed, so a reverse proxy can change them. Valid paths contain only unreserved characters, so no escaping rules are needed; a percent-encoded path is rejected.
-- With `for=variants` the last segment is signed as `*`: `/my-bucket/users/123/images/<id>/*`. It covers every variant in every format, also those added to the config later, but **never `_orig`**, which can contain GPS data. `*` cannot occur in a real path, so the two forms cannot be confused.
-- Without it, `/small`, `/small.webp` and `/_orig` are different paths and need separate signatures. `/small` still chooses the format by `Accept`.
+`text` has one field per line. It always has 10 lines, separated by `\n`, without one at the end:
+
+| Line | Content | Example |
+|---|---|---|
+| 1 | Version and purpose | `moxyd/v1/url` |
+| 2 | Bucket | `my-bucket` |
+| 3 | Tenant, empty if there is none | `users` |
+| 4 | Value, empty if there is none | `123` |
+| 5 | `files` or `images` | `images` |
+| 6 | Id, lowercase with hyphens | `01a2a995-da60-7000-8000-000000000001` |
+| 7 | `_orig`, the variant as in the URL, or `*` for all variants | `small.webp` |
+| 8 | Key id | `backend-1` |
+| 9 | `iat` | `1798189200` |
+| 10 | `exp` | `1798192800` |
+
+- **The order and the content of these lines belong to the protocol.** They name the object and do not follow the URL, so a new structure of URLs would not change any signature.
+- An empty line is not left out. No field can contain a line break, a tenant or a value is never empty, and no variant can be called `_orig` or `*`, so two objects never have the same text.
+- The domain, the prefix and other query parameters are not signed, so a reverse proxy can change them. A percent-encoded path is rejected.
+- With `for=variants` line 7 is `*`. It covers every variant in every format, also those added to the config later, but **never `_orig`**, which can contain GPS data.
+- Without it, `small`, `small.webp` and `_orig` need separate signatures. `/small` still chooses the format by `Accept`.
 - Config still applies: a signed `_orig` returns 404 when `serve_orig` is off, and expired objects stay expired.
 - If `sig` is present on a private object, only it is checked. There is no fallback to the cookie.
 - Anyone who has the URL can use it until `exp`.
 - Only for signed URLs, the SDK rounds `iat` down to a step, one hour by default, and sets `exp = iat + step + lifetime`. Repeated calls then return the same URL, so browsers can cache it. The URL lives at least the requested lifetime and at most one step longer. Tokens are never rounded. `max_lifetime.url` applies to the sum of both.
 
-Test vector: secret `00 01 … 1f`, key id and times as in the example above.
+Test vectors: secret `00 01 … 1f`, bucket `my-bucket`, id `01a2a995-da60-7000-8000-000000000001`, key id and times as in the table above.
 
-```
-path = /my-bucket/users/123/images/01a2a995-da60-7000-8000-000000000001/small
-sig  = PWM2e7fxXWBGvW_UK1STLjiSpjaNewmKiyYaCgS8az0
-
-path = /my-bucket/users/123/images/01a2a995-da60-7000-8000-000000000001/*
-sig  = AItHP71Q8XhBIWz7qPhoEdMeZn7kwNuY6YTd3yGMlsk
-```
+| Tenant | Value | Type | Line 7 | `sig` |
+|---|---|---|---|---|
+| `users` | `123` | `images` | `small` | `i7tGrZ46aymL-ODzZRizv4VpOJ-Albgyyas6-krr-sM` |
+| `users` | `123` | `images` | `small.webp` | `GqCFiBq_cLBTe6yraINdFnRx60oToG8oFw9V3X-GzKY` |
+| `users` | `123` | `images` | `*` | `tDjHg0OB4S3FIjIdvj5Fd0Pml6luvXPSRuztlIZiX-Q` |
+| `users` | `123` | `images` | `_orig` | `lHVXCPmi_SJOXYPpq0L_ALGf_tZdrSOVhcK0Os6paZ8` |
+| `public` | | `images` | `small` | `Ei8KGQ0wh9brpGe3XO2oZlqg4z9P7ZCt4wXTFFcfN5U` |
+| |  | `files` | `_orig` | `bhLRYSQB7f8Gw-d3KGfpa-ViQlPBMPYeewxfaLk2Y5k` |
 
 ### Token format
 

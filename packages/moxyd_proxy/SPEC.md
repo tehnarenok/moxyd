@@ -162,7 +162,7 @@ Written by hand instead of with `tower-http`, whose layer has one configuration 
 | `InvalidImage` | 422 | `invalid_image` |
 | `Input` | 400, usually nobody receives it | `bad_request` |
 | `Busy` | 503, `Retry-After` of `RETRY_AFTER` (5 seconds) | `busy` |
-| `Storage`, and everything unexpected | 500 | `internal` |
+| `Storage`, `Encode`, and everything unexpected | 500 | `internal` |
 
 ```json
 { "error": "type_not_allowed", "message": "this type of file is not allowed" }

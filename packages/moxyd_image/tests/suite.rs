@@ -6,7 +6,7 @@
 use std::{fs, io, path::Path};
 
 use bytes::Bytes;
-use futures::{Stream, TryStreamExt, stream};
+use futures::{Stream, StreamExt, TryStreamExt, stream};
 use image::{
     DynamicImage, ExtendedColorType, GenericImageView, ImageEncoder, Rgb, RgbImage, Rgba,
     RgbaImage,
@@ -266,6 +266,8 @@ async fn sizes_follow_the_tables() {
             format: SourceFormat::Png,
             width: source_width,
             height: source_height,
+            alpha: false,
+            decode_memory: 0,
         };
         assert_eq!(
             plan(&info, &png(config.clone())).unwrap(),
@@ -297,6 +299,201 @@ async fn results_that_a_format_cannot_hold_are_too_large() {
     assert!(matches!(result, Err(Error::TooLarge(_))));
 
     encode(&panorama, output(original(), OutputFormat::Jpeg)).await;
+}
+
+/// Sorted by index: `true` for a result, `false` for `TooLarge`.
+async fn made(max_job_memory: u64, data: &[u8], outputs: Vec<Output>) -> Vec<bool> {
+    let processor = ImageProcessor::new(Limits {
+        max_job_memory: Some(max_job_memory),
+        ..Limits::default()
+    });
+    let job = Job {
+        outputs: outputs.clone(),
+        max_pixels: 100_000_000,
+    };
+    let processed = processor.unwrap().process(chunks(data), job).await;
+    let images: Vec<_> = processed.unwrap().images.collect().await;
+    assert_eq!(images.len(), outputs.len());
+
+    let mut made = vec![false; outputs.len()];
+    for image in images {
+        match image {
+            Ok(image) => made[image.index] = true,
+            Err(err) => assert!(matches!(err, Error::TooLarge(_)), "{err}"),
+        }
+    }
+    made
+}
+
+fn wide(width: u32, format: OutputFormat) -> Output {
+    let config = TransformConfig {
+        width: Some(width),
+        ..Default::default()
+    };
+    Output {
+        quality: None,
+        ..output(config, format)
+    }
+}
+
+#[tokio::test]
+async fn an_output_that_is_too_large_does_not_stop_the_others() {
+    use OutputFormat::{Jpeg, Webp};
+
+    // The WebP of the full size needs 16 MiB, everything else less than 7.
+    let source = to_png(&quarters(1000, 1000));
+    let (small, full) = (wide(40, Jpeg), wide(1000, Webp));
+    for (outputs, expected) in [
+        (vec![small.clone(), full.clone()], [true, false]),
+        (vec![full, small], [false, true]),
+    ] {
+        assert_eq!(made(8 << 20, &source, outputs).await, expected);
+    }
+
+    // The format cannot hold this side.
+    let panorama = to_png(&RgbImage::new(17_000, 2));
+    let outputs = [Webp, Jpeg].map(|format| output(TransformConfig::default(), format));
+    assert_eq!(
+        made(512 << 20, &panorama, outputs.into()).await,
+        [false, true]
+    );
+}
+
+#[tokio::test]
+async fn the_heaviest_output_is_left_out_if_not_all_fit_together() {
+    // 17.3 and 10 MiB alone, 18.3 MiB together.
+    let source = to_png(&quarters(1000, 1000));
+    let [large, small] = [1000, 600].map(|width| wide(width, OutputFormat::Png));
+    for output in [&large, &small] {
+        let alone = made(18 << 20, &source, vec![output.clone()]).await;
+        assert_eq!(alone, [true]);
+    }
+    for (outputs, expected) in [
+        (vec![large.clone(), small.clone()], [false, true]),
+        (vec![small, large], [true, false]),
+    ] {
+        assert_eq!(made(18 << 20, &source, outputs).await, expected);
+    }
+}
+
+/// Decoding 16 bits needs more than each of these outputs alone, but not more
+/// than all of them together.
+#[tokio::test]
+async fn the_heaviest_output_is_found_if_decoding_needs_more() {
+    let pixels = vec![0; 1000 * 1000 * 3 * 2];
+    let mut source = Vec::new();
+    PngEncoder::new(&mut source)
+        .write_image(&pixels, 1000, 1000, ExtendedColorType::Rgb16)
+        .unwrap();
+
+    let [large, medium, small] = [600, 550, 450].map(|width| wide(width, OutputFormat::Png));
+    for (outputs, expected) in [
+        (
+            vec![small.clone(), medium.clone(), large.clone()],
+            [true, true, false],
+        ),
+        (vec![large, medium, small], [false, true, true]),
+    ] {
+        assert_eq!(made(11_980 << 10, &source, outputs).await, expected);
+    }
+}
+
+#[tokio::test]
+async fn nothing_fits() {
+    let processor = ImageProcessor::new(Limits {
+        max_job_memory: Some(8 << 20),
+        ..Limits::default()
+    })
+    .unwrap();
+    let job = |outputs| Job {
+        outputs,
+        max_pixels: 100_000_000,
+    };
+    let webp = wide(2000, OutputFormat::Webp);
+
+    // Every output is too large, but decoding would fit. The pixels are damaged,
+    // so decoding them would give another error.
+    let mut source = to_png(&quarters(1000, 1000));
+    source.truncate(100);
+    let outputs = vec![
+        wide(1000, OutputFormat::Webp),
+        wide(1000, OutputFormat::Png),
+    ];
+    let result = processor.process(chunks(&source), job(outputs)).await;
+    assert!(matches!(result, Err(Error::TooLarge(_))), "{result:?}");
+    let small = vec![wide(10, OutputFormat::Jpeg)];
+    let result = processor.process(chunks(&source), job(small)).await;
+    assert!(matches!(result, Err(Error::InvalidImage(_))), "{result:?}");
+
+    // The source is too large to decode, whatever is made of it.
+    let source = to_png(&RgbImage::new(2000, 2000));
+    let info = probe(&source).unwrap();
+    for output in [webp, wide(1, OutputFormat::Jpeg)] {
+        assert!(!processor.fits(&info, &output));
+        let result = processor.process(chunks(&source), job(vec![output])).await;
+        assert!(matches!(result, Err(Error::TooLarge(_))), "{result:?}");
+    }
+}
+
+/// Just below and just above the limit, to the KiB.
+#[tokio::test]
+async fn fits_agrees_with_process() {
+    let processor = |kib: u64| {
+        ImageProcessor::new(Limits {
+            max_jobs: 1,
+            max_job_memory: Some(kib << 10),
+            ..Limits::default()
+        })
+        .unwrap()
+    };
+
+    let transparent = rgba_to_png(&RgbaImage::from_pixel(300, 200, Rgba([9, 9, 9, 9])));
+    let opaque = to_png(&quarters(300, 200));
+    for (source, alpha) in [(opaque, false), (transparent, true)] {
+        let info = probe(&source).unwrap();
+        assert_eq!(info.alpha, alpha);
+
+        for format in OutputFormat::ALL {
+            // The second one needs less than decoding.
+            for width in [300, 10] {
+                let output = wide(width, format);
+                // The first limit is refused, the second one is enough.
+                let (mut low, mut high) = (2049, 64 << 10);
+                while high - low > 1 {
+                    let middle = (low + high) / 2;
+                    match processor(middle).fits(&info, &output) {
+                        true => high = middle,
+                        false => low = middle,
+                    }
+                }
+                for (limit, fits) in [(low, false), (high, true)] {
+                    let job = Job {
+                        outputs: vec![output.clone()],
+                        max_pixels: 1_000_000,
+                    };
+                    let result = processor(limit).process(chunks(&source), job).await;
+                    let context = format!("{format:?} {width} {alpha} {limit}: {result:?}");
+                    match fits {
+                        true => assert!(result.is_ok(), "{context}"),
+                        false => {
+                            assert!(matches!(result, Err(Error::TooLarge(_))), "{context}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let panorama = probe(&to_png(&RgbImage::new(17_000, 2))).unwrap();
+    let full = |format| output(TransformConfig::default(), format);
+    let processor = processor(64 << 10);
+    assert!(!processor.fits(&panorama, &full(OutputFormat::Webp)));
+    assert!(processor.fits(&panorama, &full(OutputFormat::Jpeg)));
+    let invalid = Output {
+        quality: Some(5),
+        ..full(OutputFormat::Png)
+    };
+    assert!(!processor.fits(&panorama, &invalid));
 }
 
 // --------------------------------------------------------------- position

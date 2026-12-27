@@ -10,8 +10,8 @@ use tokio::time::Instant;
 
 use super::*;
 use crate::{
-    formats::{Decoded, SourceFormat},
-    image::Orientation,
+    formats::{Decoded, Header, SourceFormat},
+    image::{Orientation, Shape},
 };
 
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -92,11 +92,12 @@ async fn process(
     let queue = processor.inner.queue.clone().try_acquire_owned();
     let source = Inspected {
         decoder,
-        header: decoder.header(&[])?,
         info: ImageInfo {
             format: decoder.format(),
             width: 4,
             height: 4,
+            alpha: false,
+            decode_memory: decoder.header(&[])?.decode_memory(),
         },
     };
     let pipelines = outputs.iter().map(Pipeline::new).collect::<Result<_>>()?;
@@ -296,6 +297,8 @@ async fn one_failed_output_does_not_stop_the_others() {
     let work = Work {
         data: Bytes::new(),
         decoder: fake(|| ()),
+        // As if two others were left out.
+        indices: vec![1, 2, 4],
         pipelines,
         results,
     };
@@ -313,7 +316,7 @@ async fn one_failed_output_does_not_stop_the_others() {
         }
     }
     // The first and the last share a picture.
-    assert_eq!((indices, errors), (vec![0, 2], 1));
+    assert_eq!((indices, errors), (vec![1, 4], 1));
 }
 
 #[test]
@@ -433,6 +436,7 @@ fn opaque_images_need_less_after_decoding() {
         let work = Work {
             data: Bytes::new(),
             decoder,
+            indices: vec![0],
             pipelines: vec![Pipeline::new(&output(OutputFormat::Webp, None)).unwrap()],
             results,
         };

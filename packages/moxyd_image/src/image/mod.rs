@@ -28,7 +28,8 @@ impl Shape {
 
     /// Memory of the pixels.
     pub fn bytes(self) -> u64 {
-        self.pixels() * self.channels() as u64
+        // The size can come from a damaged file and not be checked yet.
+        self.pixels().saturating_mul(self.channels() as u64)
     }
 
     /// Bytes in one row.

@@ -4,9 +4,34 @@ version = "0.1.0"
 edition = "2024"
 license.workspace = true
 
+[features]
+# Lets tests, also those of other crates, set the clock and break the storage.
+internals = []
+
 [dependencies]
+base64 = "0.23.1"
+bytes = "1.12.2"
+futures = "0.3.34"
+# Without `std` it does not try to look into old Office files, which needs more
+# than their first bytes.
+infer = { version = "0.22.0", default-features = false, features = ["alloc"] }
 moxyd_auth = { path = "../moxyd_auth" }
 moxyd_image = { path = "../moxyd_image" }
 moxyd_storage = { path = "../moxyd_storage" }
+moxyd_types = { path = "../moxyd_types" }
 regex = "1.13.2"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
 thiserror = "2.0.24"
+tokio = { version = "1.55.0", features = ["rt", "sync", "time"] }
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
+uuid = { version = "1.29.0", features = ["v7"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread", "test-util"] }
+
+[[test]]
+name = "memory"
+required-features = ["internals"]

@@ -6,9 +6,9 @@ use super::Output;
 use crate::{
     config::{Fit, Target, check_quality},
     error::{Error, Result},
-    formats::{Encoder, Header, ImageInfo, OutputFormat, encoder},
+    formats::{Encoder, ImageInfo, OutputFormat, encoder},
     image::{Image, Shape},
-    transform::{Fingerprint, Flatten, Orient, Pad, Resize, Transform},
+    transform::{Fingerprint, Flatten, Pad, Resize, Transform},
 };
 
 /// Part of every fingerprint. Raise it whenever a codec or the processing
@@ -190,18 +190,22 @@ impl Pipeline {
 }
 
 /// Peak memory of a whole job, without the source file.
-pub fn estimate(header: &Header, pipelines: &[Pipeline]) -> u64 {
-    let source = Orient(header.orientation).output(header.shape);
-    let held = source.bytes();
-    let turning = match header.orientation.swaps_sides() {
-        true => held * 2,
-        false => held,
-    };
-    header
-        .memory
-        .max(turning)
-        .saturating_add(FIXED_MEMORY)
-        .max(estimate_decoded(held, source, pipelines))
+pub fn estimate<'a>(
+    source: &ImageInfo,
+    pipelines: impl IntoIterator<Item = &'a Pipeline> + Clone,
+) -> u64 {
+    let shape = shape(source);
+    estimate_source(source).max(estimate_decoded(shape.bytes(), shape, pipelines))
+}
+
+/// The part that does not depend on the outputs.
+pub fn estimate_source(source: &ImageInfo) -> u64 {
+    source.decode_memory.saturating_add(FIXED_MEMORY)
+}
+
+/// Of the decoded and turned picture.
+pub fn shape(source: &ImageInfo) -> Shape {
+    Shape::new(source.width, source.height, source.alpha)
 }
 
 /// Peak memory from now on, when the source is decoded and holds `held` bytes.
@@ -227,7 +231,7 @@ pub fn estimate_decoded<'a>(
 /// Size of the result, or `TooLarge` if the format cannot hold it. Decodes
 /// nothing.
 pub fn plan(source: &ImageInfo, output: &Output) -> Result<(u32, u32)> {
-    Pipeline::new(output)?.plan(Shape::new(source.width, source.height, false))
+    Pipeline::new(output)?.plan(shape(source))
 }
 
 /// Changes when the result may change. Used in variant file names.

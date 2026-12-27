@@ -172,6 +172,10 @@ impl Urls {
     pub fn parse(&self, url: &str) -> Result<ObjectUrl>;
     /// Builds the URL from an id, without asking anyone.
     pub fn build(&self, object: &ObjectId, name: UrlName) -> Result<ObjectUrl>;
+    /// Where to send an upload. Without a token.
+    pub fn build_upload(&self, path: &UploadPath) -> Result<String>;
+    /// The URL of an object without a name, to check that it exists.
+    pub fn build_unnamed(&self, object: &ObjectId) -> Result<String>;
 }
 
 pub struct ObjectId {
@@ -197,7 +201,16 @@ pub struct ObjectPath {
 impl ObjectPath {
     /// Fails for a template: a request always has a real name.
     pub fn parse(path: &str) -> Result<Self>;
+    /// `/<bucket>/<scope>/<type>/<id>`, an object without a name.
+    pub fn parse_unnamed(path: &str) -> Result<ObjectId>;
     pub fn target(&self) -> Target<'_>;     // for tokens
+}
+
+/// `/<bucket>/<scope>/<type>`, where uploads go. Has `parse` and `target` too.
+pub struct UploadPath {
+    pub bucket: String,
+    pub tenant: Option<Tenant>,
+    pub media: MediaType,
 }
 
 /// An `ObjectPath` or a template with its `public_url`.
@@ -262,7 +275,7 @@ Verification and permission are separate steps. A failed verification means 401,
 
 `allows` already includes the issuer's rules.
 
-**Signed URLs have no `Target`.** A target is a bucket and a tenant, which is all that a token can name. A signed URL names one object, so it is verified against the whole `ObjectPath`: bucket, tenant, value, type, id and name. The signature is computed over the text that is built from this `ObjectPath`, by the same function that the signer uses. The access therefore belongs to exactly the object that the proxy is about to serve, and `allowed` takes no argument that could name another one. It only checks the issuer's rules, with the operation `Read`.
+**Signed URLs have no `Target`.** A target is a bucket and a tenant, which is all that a token can name. A signed URL names one object, so it is verified against the whole `ObjectPath`: bucket, tenant, value, type, id and name. The signature is computed over a text with one field of this `ObjectPath` per line, built by the same function that the signer uses. Its order belongs to the protocol (root spec, section 6) and does not follow the URL. The access therefore belongs to exactly the object that the proxy is about to serve, and `allowed` takes no argument that could name another one. It only checks the issuer's rules, with the operation `Read`.
 
 ### Order of checks
 
@@ -282,7 +295,7 @@ For signed URLs the same checks apply, as far as they have these parts.
 
 ### Signed URL parameters
 
-- `for` is absent or `variants`, any other value is `Malformed`. With it, the path must be a variant of an image, not `_orig`, and its name is replaced with `*` before the signature is checked. Without it, the name is signed as it is.
+- `for` is absent or `variants`, any other value is `Malformed`. With it, the path must be a variant of an image, not `_orig`, and line 7 of the signed text is `*` instead of its name. Without it, the name is signed as it is.
 - `key`, `iat`, `exp` and `sig` must each occur exactly once, `for` at most once. Numbers are decimal without a sign or leading zeros.
 - Other query parameters are ignored and are not covered by the signature. The proxy must not let them change the response.
 - `ObjectPath::parse` accepts only a valid object: names, value, UUIDv7 in its usual form and variant name are all checked. There is one parser for requests and for `Urls`.
@@ -407,7 +420,7 @@ src/
   keys/        Secret, DerivedKey, UnixDay
   signer/
   token/       text and JSON of a token, conversion to access types
-  url/         Urls, ObjectUrl, ObjectPath, canonical string, query parameters
+  url/         Urls, ObjectUrl, ObjectPath, signed text, query parameters
   verifier/
 testdata/
   vectors.json
@@ -426,7 +439,7 @@ testdata/
 - **Time:** the first and last valid second; clock skew of 5 minutes; issued just before and just after midnight UTC; a URL step across midnight; tokens are not rounded.
 - **Variants:** one signature works for every name and format, but not for `_orig`, another object or `files`; adding or removing `for` breaks any signature; a request for a variant literally named `*` is rejected.
 - **URLs:** `parse` and `build` are inverse. Rejected: another host, scheme or port, `media.example.com.evil.com`, `user@host`, `public_url` without a slash after it (`/my-bucket2`), `..`, `//`, `%2e`, queries. Every field of `Expected` alone and together.
-- **Signed objects:** for one signature, every changed part of the path is rejected: bucket, tenant, value, type, id and name.
+- **Signed objects:** for one signature, every changed part of the path is rejected: bucket, tenant, value, type, id and name. The same for a tenant or a value that is missing or added. The signed text is compared with one that is written out.
 - **Config:** repeated key ids and secrets, empty rules; errors never contain a secret, also not one in the field of the id.
 - **Lifetime:** a correctly signed token with a lifetime above the maximum is rejected.
 - **Random input** never panics.
@@ -442,15 +455,16 @@ token key  734581795a78a08a9754ccc6a24daed894dc4401b46b716f2844ae2a0428bc42
 url key    3722944ea08d296cc69f10d5eaf607d0a426f302146d015c3e9a93d0fb813877
 ```
 
-Signed URLs, one exact and one for all variants:
+Signed URLs, bucket `my-bucket`, id `01a2a995-da60-7000-8000-000000000001`. The last two have empty lines, which are easy to get wrong:
 
-```
-/my-bucket/users/123/images/01a2a995-da60-7000-8000-000000000001/small
-sig = PWM2e7fxXWBGvW_UK1STLjiSpjaNewmKiyYaCgS8az0
-
-/my-bucket/users/123/images/01a2a995-da60-7000-8000-000000000001/*
-sig = AItHP71Q8XhBIWz7qPhoEdMeZn7kwNuY6YTd3yGMlsk
-```
+| Tenant | Value | Type | Line 7 | `sig` |
+|---|---|---|---|---|
+| `users` | `123` | `images` | `small` | `i7tGrZ46aymL-ODzZRizv4VpOJ-Albgyyas6-krr-sM` |
+| `users` | `123` | `images` | `small.webp` | `GqCFiBq_cLBTe6yraINdFnRx60oToG8oFw9V3X-GzKY` |
+| `users` | `123` | `images` | `*` | `tDjHg0OB4S3FIjIdvj5Fd0Pml6luvXPSRuztlIZiX-Q` |
+| `users` | `123` | `images` | `_orig` | `lHVXCPmi_SJOXYPpq0L_ALGf_tZdrSOVhcK0Os6paZ8` |
+| `public` | | `images` | `small` | `Ei8KGQ0wh9brpGe3XO2oZlqg4z9P7ZCt4wXTFFcfN5U` |
+| |  | `files` | `_orig` | `bhLRYSQB7f8Gw-d3KGfpa-ViQlPBMPYeewxfaLk2Y5k` |
 
 Read token: one grant, `my-bucket`, tenant `users`, value `123`:
 

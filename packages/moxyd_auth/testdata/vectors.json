@@ -11,12 +11,55 @@
   },
   "signed_urls": [
     {
-      "path": "/my-bucket/users/123/images/01a2a995-da60-7000-8000-000000000001/small",
-      "sig": "PWM2e7fxXWBGvW_UK1STLjiSpjaNewmKiyYaCgS8az0"
+      "bucket": "my-bucket",
+      "tenant": "users",
+      "value": "123",
+      "type": "images",
+      "id": "01a2a995-da60-7000-8000-000000000001",
+      "name": "small",
+      "sig": "i7tGrZ46aymL-ODzZRizv4VpOJ-Albgyyas6-krr-sM"
     },
     {
-      "path": "/my-bucket/users/123/images/01a2a995-da60-7000-8000-000000000001/*",
-      "sig": "AItHP71Q8XhBIWz7qPhoEdMeZn7kwNuY6YTd3yGMlsk"
+      "bucket": "my-bucket",
+      "tenant": "users",
+      "value": "123",
+      "type": "images",
+      "id": "01a2a995-da60-7000-8000-000000000001",
+      "name": "small.webp",
+      "sig": "GqCFiBq_cLBTe6yraINdFnRx60oToG8oFw9V3X-GzKY"
+    },
+    {
+      "bucket": "my-bucket",
+      "tenant": "users",
+      "value": "123",
+      "type": "images",
+      "id": "01a2a995-da60-7000-8000-000000000001",
+      "name": "*",
+      "sig": "tDjHg0OB4S3FIjIdvj5Fd0Pml6luvXPSRuztlIZiX-Q"
+    },
+    {
+      "bucket": "my-bucket",
+      "tenant": "users",
+      "value": "123",
+      "type": "images",
+      "id": "01a2a995-da60-7000-8000-000000000001",
+      "name": "_orig",
+      "sig": "lHVXCPmi_SJOXYPpq0L_ALGf_tZdrSOVhcK0Os6paZ8"
+    },
+    {
+      "bucket": "my-bucket",
+      "tenant": "public",
+      "type": "images",
+      "id": "01a2a995-da60-7000-8000-000000000001",
+      "name": "small",
+      "sig": "Ei8KGQ0wh9brpGe3XO2oZlqg4z9P7ZCt4wXTFFcfN5U"
+    },
+    {
+      "bucket": "my-bucket",
+      "type": "files",
+      "id": "01a2a995-da60-7000-8000-000000000001",
+      "name": "_orig",
+      "sig": "bhLRYSQB7f8Gw-d3KGfpa-ViQlPBMPYeewxfaLk2Y5k"
     }
   ],
   "tokens": [

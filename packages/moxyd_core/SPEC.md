@@ -99,7 +99,7 @@ let read = found.read(range).await?;      // size, type and ETag
 Body::from_stream(read.body)              // the content, never collected in memory
 ```
 
-The time comes from a clock inside of `Core` that tests can set.
+The time comes from a clock inside of `Core` that tests can set. The feature `internals`, off by default, gives other crates and `tests/` the same access: the clock, and a storage that can be watched, slowed down and broken.
 
 ## 2. Config
 
@@ -203,11 +203,13 @@ A variant without an explicit format gets the first of its formats that is in `a
 - Make the choice for **every** source format. If all give the same result, it is known without the storage. With browsers that accept WebP this is the normal case, and `_meta` is not needed.
 - If not, `etag()` is `None`, and `read` loads `_meta` first.
 
+**Formats that do not fit are skipped,** as if they were not in the list. `ImageProcessor::fits` decides: WebP cannot hold more than 16383 pixels per side, and a full-size WebP of a 48-megapixel photo needs more than the default `max_job_memory`, while JPEG does not. The same list is used everywhere: for what is made at the upload, for the formats in its response, and for reading. So a client is never promised a format that it cannot get. If not even decoding the image fits, no format does: the response of the upload has no variants, and every request for one is `NotFound`.
+
 ### Variant
 
 1. Read its file. If it is there, that was all: **no `_meta`, two requests to S3**.
-2. If not, load `_meta`, once per variant and only before generating it. It says whether the object exists (otherwise `NotFound`), the source format and the dimensions. So a wrong format or a size that WebP cannot hold is found without reading the whole original.
-3. An explicit format that is not in the list for this source is `NotFound`. A format that cannot hold the size (`moxyd_image::plan`) is skipped, and the next one of the list is tried from step 1. If the format was explicit: `NotFound`.
+2. If not, load `_meta`, once per variant and only before generating it. It says whether the object exists (otherwise `NotFound`), the source format, the dimensions, `alpha` and `decode_memory`. So a format that is wrong or does not fit is found without reading the original.
+3. An explicit format that is not in the list for this source is `NotFound`. If the chosen format does not fit, the choice is made again without it, and step 1 is repeated with the new one. If the format was explicit, or none fits: `NotFound`. An image above `max_pixels`, because the limit was lowered after its upload, is `TooLarge`, also without reading the original.
 4. Generate it, section 6.
 
 The result can have another format than `Found` expected. `Read::etag` is always right, so the proxy compares it once more.
@@ -240,7 +242,7 @@ Images are at most a few megabytes and are needed as a whole, so they are collec
 
 1. Collect the body within the memory limit of section 7. The same limits of size.
 2. Detect the format. Only the formats of `moxyd_image`; the size from `probe` must be within `max_pixels`.
-3. Process the outputs of variants with `sync` (all formats) and `default_sync` (the first one), in **one** job.
+3. Process the outputs of variants with `sync` (all formats that fit) and `default_sync` (the first one that fits), in **one** job.
 4. Write `_orig` and the results in parallel, then `_meta`. Each result is written as soon as it is ready, and no write takes longer than `image_storage_timeout`.
 5. If `_orig` or `_meta` fails, delete the object, and the upload fails. If a variant fails, only log it: it is made at the first request.
 
@@ -249,9 +251,10 @@ What a failure in step 3 means:
 | Error of `moxyd_image` | Upload |
 |---|---|
 | `InvalidImage`, `UnsupportedFormat` | Refused, nothing is stored |
-| `TooLarge`, `Busy`, `Encode` | Goes on without these variants |
+| `TooLarge`, `Busy`, `Encode` | Goes on without the outputs that failed. If the whole job failed, without all of them |
 
-- A large photo is therefore always kept, even if a full-size WebP of it does not fit into `max_job_memory`.
+- A large photo is therefore always kept, and one heavy variant does not stop the small ones.
+- Outputs that fit alone but not together: `moxyd_image` leaves out the heaviest. They are made at the first request.
 - If all variants are `lazy`, only the header was read. A damaged image is then noticed at the first request of a variant.
 
 ### Both
@@ -263,15 +266,16 @@ What a failure in step 3 means:
 
 ### Types
 
-A table in this crate: name for the config, MIME type, extension, signature. Images use `moxyd_image::detect`. Everything else comes from a pure Rust crate for signatures (candidate: `infer`), limited to the types of the table, so that an update cannot change what is allowed. Unknown content is `application/octet-stream`. The `Content-Type` of the client is ignored.
+A table in this crate: name for the config, MIME type, extension, signature. Images use `moxyd_image::detect`. Everything else comes from `infer`, limited to the types of the table, so that an update cannot change what is allowed. The old `doc`, `xls` and `ppt` are missing: their first bytes do not tell them apart. For `docx`, `xlsx` and `pptx` this crate looks at the names in the archive itself, because `infer` finds them only in the usual order. Text, such as HTML, has no signature and counts as unknown. Unknown content is `application/octet-stream`. The `Content-Type` of the client is ignored.
 
 ## 6. Generating a variant
 
-1. **One generation for all.** A map from object and file name to the running task. Whoever finds an entry waits for the same result.
-2. Take memory for the original, section 7, and read `_orig` completely.
-3. `ImageProcessor::process` with this one output.
-4. Give the encoded bytes to everyone who waits, and write them to the storage at the same time, for at most `image_storage_timeout`. Nobody waits for the write, and if it fails, it is only logged.
-5. Remove the entry from the map after the write, so that a request in between does not start again.
+1. **One generation for all.** A map from object and file name to the running task. Whoever finds an entry waits for the same result. Loading `_meta` is a part of the task, unless the request already has it.
+2. Look for the file once more. A slow answer that there is none can be older than the end of another generation, and then all the work would be done twice.
+3. Take memory for the original, section 7, and read `_orig` completely.
+4. `ImageProcessor::process` with this one output.
+5. Give the encoded bytes to everyone who waits, and write them to the storage at the same time, for at most `image_storage_timeout`. Nobody waits for the write, and if it fails, it is only logged.
+6. Remove the entry from the map after the write, so that a request in between does not start again.
 
 - It is a task of `Core` and **goes on if all clients go away**: the work is almost done, and the next request needs it.
 - An error goes to all who wait. It is not remembered, the next request tries again.
@@ -287,7 +291,7 @@ A table in this crate: name for the config, MIME type, extension, signature. Ima
 | Files | One part of a multipart upload each, in `moxyd_storage` |
 
 - `source_memory` is a semaphore. The permit is attached to the bytes and is returned when the last copy is dropped, never earlier, as in `moxyd_image`.
-- If the size is known (`Content-Length`, or the size of `_orig`), all of it is taken at once. Otherwise it grows with the data.
+- If the size is known (`Content-Length`, or the size of `_orig`), all of it is taken at once. Otherwise it grows with the data, in steps of 256 KiB, or by what is left if that is enough for the data at hand.
 - **Nobody waits for it.** If it is not enough, the request fails with `Busy`. Many uploads that wait for each other while holding a part could never finish.
 - `source_memory` must be at least the largest `images.max_size`, otherwise such an image could never be uploaded. `Core::new` checks this.
 
@@ -300,14 +304,16 @@ JSON, encrypted like every other file if the bucket is:
   "version": 1,
   "bucket": "my-bucket", "tenant": "users", "value": "123",
   "type": "images",
+  "image": { "width": 4284, "height": 5712, "alpha": false, "decode_memory": 171291456 },
   "content_type": "image/heic",
   "size": 2417733,
-  "sha256": "9f86d081…",
-  "image": { "width": 4284, "height": 5712 }
+  "sha256": "9f86d081…"
 }
 ```
 
-- `tenant`, `value` and `image` are absent if there is nothing to say. Another kind of media gets its own field next to `image`. Dimensions are after EXIF orientation.
+- `tenant` and `value` are absent if there is nothing to say.
+- `image` is required if `type` is `images`. For `files` it is ignored, like every unknown field. Another kind of media gets a `type` and a field of its own, whose name must not be that of another field here.
+- Dimensions are after EXIF orientation. `alpha` and `decode_memory` (section 4 of `moxyd_image`) are properties of the image, not decisions, so they stay right when limits in the config change. `decode_memory` is an estimate of the moxyd that stored the image: after a change of a decoder it can be off for old images, which then costs a `TooLarge` or a missing format, never memory.
 - Written once, never changed. Unknown fields are ignored when reading, so a newer moxyd can add some. An unknown `version` is an error.
 - If bucket, tenant, value or type do not match the path, the object is `NotFound`, and an error is logged: somebody has moved files.
 
@@ -327,9 +333,10 @@ JSON, encrypted like every other file if the bucket is:
 | `Timeout` | The client was too slow |
 | `Input` | The body of the client failed, usually because it went away |
 | `Busy` | Memory or the image queue is full, or `shutdown` was called |
+| `Encode(source)` | An image could not be encoded |
 | `Storage(source)` | The storage failed, or a file is damaged |
 
-`Storage` is logged here with its source, because the client gets no details. Nothing else is logged as an error: refusals are normal.
+`Storage` and `Encode` are logged here with their source, because the client gets no details. Nothing else is logged as an error: refusals are normal.
 
 ## 10. Shutdown
 
@@ -339,7 +346,8 @@ JSON, encrypted like every other file if the bucket is:
 
 | Crate | Change | Why |
 |---|---|---|
-| `moxyd_auth` | `UploadPath { bucket, tenant, media }` and the path of an object without a name, with `parse` and `build` next to `ObjectPath` | One parser for all paths. The SDK builds upload URLs from it |
+| `moxyd_auth` | `UploadPath { bucket, tenant, media }` and `Urls::build_upload`; for an object without a name `ObjectPath::parse_unnamed` and `Urls::build_unnamed` | One parser for all paths. The SDK builds upload URLs from it |
+| `moxyd_image` | `ImageProcessor::fits`, `ImageInfo::alpha` and `decode_memory`, and outputs that are too large fail on their own, section 4 of its spec | One heavy variant must not stop the others |
 | `moxyd_config` | Section `limits` of the config file, `CoreConfig` | New options |
 
 ## 12. Structure
@@ -348,14 +356,20 @@ JSON, encrypted like every other file if the bucket is:
 src/
   lib.rs       Core
   access/      section 3
+  clock/       the current time
   config/      CoreConfig and its types
   error/
   generate/    section 6: running tasks, waiting
   memory/      source_memory, bytes with a permit
   meta/        section 8
   read/        Found, Read, ETag, choice of the format
+  store/       moxyd_storage with our errors, log and time limit
+  tasks/       uploads and generations that outlive a client
   types/       table of file types
   upload/      files, images
+  tests/       section 13
+tests/
+  memory.rs    slow storage, with a counting allocator
 ```
 
 ## 13. Tests
@@ -367,6 +381,7 @@ With a filesystem storage in a temporary folder, a storage that can be made slow
 - **No storage access** for refusals and for `open`: a storage that fails on every call.
 - **Requests:** a stored variant needs no `_meta`; counted.
 - **Formats:** the table of source formats × `accepted` × lists; `etag()` is `None` exactly when the choice depends on the source; WebP above 16383 pixels.
+- **A heavy variant:** `small` and a full-size `full` with `[webp, jpeg]`, both `sync`, and a low `max_job_memory` that only JPEG fits. The upload stores `small` and `full.jpeg`, and its response lists no `webp` for `full`. `full` with `Accept: image/webp` returns the stored JPEG without reading `_orig`; `full.webp` is `NotFound`. With a higher limit after a restart, the same object is served as WebP.
 - **Upload:** limits to the byte, with and without an announced size; a lower limit in the token; types; a client that goes away before and after the last byte; a failure of each write; nothing or everything is left.
 - **One generation:** 100 requests at once decode once. All of them go away: the variant is stored. An error reaches all, and the next request tries again.
 - **Slow storage:** writes take 10 seconds, many uploads at once. Memory stays below the limits, the rest gets `Busy`, and everything works again afterwards. Measured with a counting allocator, as in `moxyd_image`.

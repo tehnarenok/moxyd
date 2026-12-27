@@ -15,6 +15,7 @@ use moxyd_image::{
     internals::{
         Decoder, FIXED_MEMORY, Image, Pipeline, Shape, decoder, encoder, estimate, estimate_decoded,
     },
+    probe,
 };
 use support::{Counting, file, measure, noise, picture, scaled, transparent, width};
 
@@ -215,12 +216,12 @@ fn jobs(failures: &mut Vec<String>) {
         ),
     ] {
         let data = Bytes::from(file(file_name));
-        let header = decoder(&data).unwrap().header(&data).unwrap();
+        let source = probe(&data).unwrap();
         let pipelines: Vec<_> = outputs
             .iter()
             .map(|output| Pipeline::new(output).unwrap())
             .collect();
-        let estimate = estimate(&header, &pipelines);
+        let estimate = estimate(&source, &pipelines);
 
         let (results, peak) = measure(|| {
             runtime.block_on(async {

@@ -6,7 +6,7 @@ use base64::Engine;
 use moxyd_auth::{
     Deletion, DerivedKey, Error, Expected, Grant, Issuer, IssuerKey, MaxLifetime, MediaType,
     ObjectId, ObjectPath, ObjectUrl, Op, Param, Purpose, Rule, RuleTenant, Scope, Secret, Signer,
-    Target, TargetTenant, Tenant, UnixDay, Upload, UrlName, Urls, Verifier,
+    Target, TargetTenant, Tenant, UnixDay, Upload, UploadPath, UrlName, Urls, Verifier,
 };
 use rand::{RngExt, SeedableRng, rngs::SmallRng};
 use serde_json::Value;
@@ -216,15 +216,39 @@ fn vectors() {
         assert_eq!(token.as_ref().unwrap(), &text(&vector["token"]));
     }
 
-    let query = |i: usize| {
-        let sig = text(&vectors["signed_urls"][i]["sig"]);
-        format!("key={KEY_ID}&iat={NOW}&exp={}&sig={sig}", NOW + 3600)
-    };
-    let exact = text(&vectors["signed_urls"][0]["path"]);
-    let any = text(&vectors["signed_urls"][1]["path"]).replace('*', "small");
-    assert_eq!(check_url(&exact, &query(0), NOW), Ok(()));
-    let query = format!("for=variants&{}", query(1));
-    assert_eq!(check_url(&any, &query, NOW), Ok(()));
+    // `iat` and `exp` are exactly those of the vectors.
+    let signer = signer.with_url_step(secs(1)).unwrap();
+    let signed_urls = vectors["signed_urls"].as_array().unwrap();
+    assert_eq!(signed_urls.len(), 6);
+    for vector in signed_urls {
+        let object = ObjectId {
+            bucket: text(&vector["bucket"]),
+            tenant: vector.get("tenant").map(|name| Tenant {
+                name: text(name),
+                value: vector.get("value").map(text),
+            }),
+            media: match vector["type"].as_str().unwrap() {
+                "files" => MediaType::Files,
+                "images" => MediaType::Images,
+                other => panic!("{other}"),
+            },
+            id: text(&vector["id"]).parse().unwrap(),
+        };
+        let (name, requested, form) = match vector["name"].as_str().unwrap() {
+            "_orig" => (UrlName::Orig, "_orig", ""),
+            "*" => (UrlName::Template, "small", "for=variants&"),
+            name => (UrlName::Variant(name.into()), name, ""),
+        };
+        let sig = text(&vector["sig"]);
+        let expected = format!("{form}key={KEY_ID}&iat={NOW}&exp={}&sig={sig}", NOW + 3600);
+
+        let url = urls().build(&object, name).unwrap();
+        let signed = signer.sign_url(&url, HOUR - secs(1), at(NOW)).unwrap();
+        let (path, query) = split(&signed);
+        assert_eq!(query, expected, "{vector}");
+        let path = path.replace("{variant}", requested);
+        assert_eq!(check_url(&path, &expected, NOW), Ok(()), "{vector}");
+    }
 }
 
 #[test]
@@ -692,6 +716,104 @@ fn invalid_request_paths() {
 }
 
 #[test]
+fn paths_without_a_name() {
+    let id: moxyd_auth::Uuid = ID.parse().unwrap();
+    for (scope, tenant) in [
+        ("", None),
+        ("/public", Some(("public", None))),
+        ("/users/123", Some(("users", Some("123")))),
+        // A tenant and a value may be called like a media type.
+        ("/images", Some(("images", None))),
+        ("/images/files", Some(("images", Some("files")))),
+    ] {
+        for (name, media) in [("files", MediaType::Files), ("images", MediaType::Images)] {
+            let upload = UploadPath {
+                bucket: "my-bucket".into(),
+                tenant: tenant.map(|(name, value)| Tenant {
+                    name: name.into(),
+                    value: value.map(Into::into),
+                }),
+                media,
+            };
+            let object = ObjectId {
+                bucket: upload.bucket.clone(),
+                tenant: upload.tenant.clone(),
+                media,
+                id,
+            };
+            let path = format!("/my-bucket{scope}/{name}");
+            let unnamed = format!("{path}/{ID}");
+
+            assert_eq!(UploadPath::parse(&path).as_ref(), Ok(&upload));
+            assert_eq!(upload.target(), target(tenant));
+            assert_eq!(ObjectPath::parse_unnamed(&unnamed).as_ref(), Ok(&object));
+
+            let url = |path: &str| format!("https://media.example.com{path}");
+            assert_eq!(urls().build_upload(&upload), Ok(url(&path)));
+            assert_eq!(urls().build_unnamed(&object), Ok(url(&unnamed)));
+
+            // No path has two meanings.
+            assert!(ObjectPath::parse(&unnamed).is_err(), "{unnamed}");
+            assert!(UploadPath::parse(&unnamed).is_err(), "{unnamed}");
+            assert!(ObjectPath::parse_unnamed(&path).is_err(), "{path}");
+            let named = format!("{unnamed}/_orig");
+            assert!(ObjectPath::parse_unnamed(&named).is_err(), "{named}");
+            assert!(UploadPath::parse(&named).is_err(), "{named}");
+        }
+    }
+
+    for bad in [
+        "",
+        "/",
+        "/images",
+        "/my-bucket",
+        "/my-bucket/",
+        "my-bucket/images",
+        "/my-bucket/images/",
+        "//my-bucket/images",
+        "/my-bucket//images",
+        "/my-bucket/videos",
+        "/my-bucket/%69mages",
+        "/my-bucket/_default/images",
+        "/my-bucket/users/../images",
+        "/my-bucket/users/1/2/images",
+        "/My-bucket/images",
+    ] {
+        assert_eq!(UploadPath::parse(bad), Err(Error::NotMoxyd), "{bad:?}");
+        let unnamed = format!("{bad}/{ID}");
+        let result = ObjectPath::parse_unnamed(&unnamed);
+        assert_eq!(result, Err(Error::NotMoxyd), "{unnamed:?}");
+    }
+    for id in ["", "1", &ID.to_uppercase(), &ID.replace("-7", "-4")] {
+        let path = format!("/my-bucket/images/{id}");
+        let result = ObjectPath::parse_unnamed(&path);
+        assert_eq!(result, Err(Error::NotMoxyd), "{path:?}");
+    }
+}
+
+#[test]
+fn urls_without_a_name_are_checked() {
+    let upload = |bucket: &str, value: Option<&str>| UploadPath {
+        bucket: bucket.into(),
+        tenant: Some(Tenant {
+            name: "users".into(),
+            value: value.map(Into::into),
+        }),
+        media: MediaType::Images,
+    };
+    assert!(is_invalid_request(
+        urls().build_upload(&upload("other", None))
+    ));
+    let path = upload("my-bucket", Some("1/../2"));
+    assert!(is_invalid_request(urls().build_upload(&path)));
+
+    // The URL would belong to the other bucket.
+    let urls = Urls::new(&[("a", "/media"), ("b", "/media/users/images")]).unwrap();
+    assert!(is_invalid_request(urls.build_upload(&upload("a", None))));
+    assert!(urls.build_upload(&upload("a", Some("1"))).is_ok());
+}
+
+#[test]
 fn keys_of_the_other_purpose() {
     let day = UnixDay::at(at(NOW)).unwrap();
     // A key that claims the wrong purpose, as in a mix-up between services.
@@ -931,6 +1053,30 @@ fn one_signature_for_all_variants() {
     }
     let any = path.replace("small", "*");
     assert_eq!(check_url(&any, &query, NOW), Err(Error::NotMoxyd));
+}
+
+/// Their lines in the signed text are empty, not missing.
+#[test]
+fn a_missing_tenant_or_value_is_signed_too() {
+    let scopes = ["", "/public", "/users/123", "/images", "/images/123"];
+    let path = |scope: &str| format!("/my-bucket{scope}/images/{ID}/small");
+    for signed_scope in scopes {
+        let signed = signer()
+            .sign_url(
+                &url(&path(signed_scope)["/my-bucket/".len()..]),
+                HOUR,
+                at(NOW),
+            )
+            .unwrap();
+        let (_, query) = split(&signed);
+        for scope in scopes {
+            let result = check_url(&path(scope), &query, NOW);
+            match scope == signed_scope {
+                true => assert_eq!(result, Ok(())),
+                false => assert!(is_bad_signature(result), "{signed_scope} {scope}"),
+            }
+        }
+    }
 }
 
 #[test]

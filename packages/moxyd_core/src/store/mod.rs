@@ -1,0 +1,157 @@
+//! `Storage` with the errors, the log and the time limit of this crate.
+
+#[cfg(any(test, feature = "internals"))]
+mod faults;
+
+use std::{future::Future, io, ops::RangeBounds, time::Duration};
+
+use bytes::Bytes;
+use futures::{Stream, StreamExt, stream::BoxStream};
+use moxyd_storage::{ObjectId, ObjectKey, Storage};
+use tokio::time::timeout;
+
+use crate::error::{BoxError, Error, Result};
+
+#[cfg(any(test, feature = "internals"))]
+pub use faults::{Action, Faults, Op};
+
+pub struct Store {
+    storage: Storage,
+    /// Longest read or write of one image file.
+    limit: Duration,
+    #[cfg(any(test, feature = "internals"))]
+    pub faults: Faults,
+}
+
+pub struct StoredFile {
+    /// Full size.
+    pub size: u64,
+    /// What `body` contains.
+    pub range: std::ops::Range<u64>,
+    pub body: BoxStream<'static, Result<Bytes>>,
+}
+
+impl Store {
+    pub fn new(storage: Storage, limit: Duration) -> Self {
+        Self {
+            storage,
+            limit,
+            #[cfg(any(test, feature = "internals"))]
+            faults: Faults::default(),
+        }
+    }
+
+    pub async fn check(&self) -> Result<()> {
+        self.storage.check().await.map_err(|err| {
+            tracing::error!(error = &err as &dyn std::error::Error, "check failed");
+            Error::Storage(std::sync::Arc::new(err))
+        })
+    }
+
+    pub async fn read(&self, key: &ObjectKey, range: impl RangeBounds<u64>) -> Result<StoredFile> {
+        #[cfg(any(test, feature = "internals"))]
+        self.faults
+            .call(Op::Read, Some(&key.part))
+            .await
+            .map_err(|err| self.failed(key, err))?;
+
+        let file = self.storage.read(key, range).await;
+        #[cfg(any(test, feature = "internals"))]
+        self.faults.answer().await;
+        let file = file.map_err(|err| self.convert(key, err))?;
+        let key = key.clone();
+        Ok(StoredFile {
+            size: file.size,
+            range: file.range,
+            body: file
+                .body
+                .map(move |bytes| bytes.map_err(|err| storage_failed(&key, err)))
+                .boxed(),
+        })
+    }
+
+    /// An [`Error`] that `body` yields is returned as it is.
+    pub async fn write<S>(&self, key: &ObjectKey, body: S) -> Result<()>
+    where
+        S: Stream<Item = Result<Bytes, BoxError>> + Send,
+    {
+        #[cfg(any(test, feature = "internals"))]
+        self.faults
+            .call(Op::Write, Some(&key.part))
+            .await
+            .map_err(|err| self.failed(key, err))?;
+
+        let written = self.storage.write(key, body).await;
+        written.map(drop).map_err(|err| self.convert(key, err))
+    }
+
+    /// Removes what an upload left behind. A failure is only logged: without
+    /// `_meta` the object does not exist, and `gc` removes the rest.
+    pub async fn clean_up(&self, object: &ObjectId) {
+        #[cfg(any(test, feature = "internals"))]
+        if let Err(err) = self.faults.call(Op::Delete, None).await {
+            tracing::warn!(?object, %err, "a failed upload was not removed");
+            return;
+        }
+
+        if let Err(err) = self.storage.delete(object).await {
+            let error = &err as &dyn std::error::Error;
+            tracing::warn!(?object, error, "a failed upload was not removed");
+        }
+    }
+
+    /// For images, which hold memory in the meantime.
+    pub async fn in_time<T>(
+        &self,
+        key: &ObjectKey,
+        work: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        timeout(self.limit, work).await.unwrap_or_else(|_| {
+            let err = io::Error::new(io::ErrorKind::TimedOut, "the storage took too long");
+            Err(self.failed(key, err))
+        })
+    }
+
+    /// `Storage`, after it was logged.
+    pub fn failed(&self, key: &ObjectKey, err: impl Into<BoxError>) -> Error {
+        storage_failed(key, err)
+    }
+
+    /// Converts an error of `moxyd_image`, and logs it if the client gets no
+    /// details. `file` is the variant, if it is known.
+    pub fn image_failed(
+        &self,
+        object: &ObjectId,
+        file: Option<&str>,
+        err: moxyd_image::Error,
+    ) -> Error {
+        let err = Error::from(err);
+        if let Error::Encode(source) = &err {
+            let error = &**source as &dyn std::error::Error;
+            tracing::error!(?object, file, error, "encoding failed");
+        }
+        err
+    }
+
+    fn convert(&self, key: &ObjectKey, err: moxyd_storage::Error) -> Error {
+        use moxyd_storage::Error as Storage;
+
+        match err {
+            Storage::NotFound => Error::NotFound,
+            Storage::RangeNotSatisfiable { size } => Error::RangeNotSatisfiable { size },
+            Storage::ReservedContent => Error::TypeNotAllowed,
+            Storage::Body(source) => match source.downcast::<Error>() {
+                Ok(err) => *err,
+                Err(source) => Error::input(source),
+            },
+            err => self.failed(key, err),
+        }
+    }
+}
+
+fn storage_failed(key: &ObjectKey, err: impl Into<BoxError>) -> Error {
+    let err: BoxError = err.into();
+    let error = &*err as &dyn std::error::Error;
+    tracing::error!(object = ?key.object, part = ?key.part, error, "the storage failed");
+    Error::Storage(err.into())
+}

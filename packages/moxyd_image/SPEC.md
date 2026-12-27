@@ -138,6 +138,10 @@ pub fn fingerprint(output: &Output) -> String;
 impl ImageProcessor {
     pub fn new(limits: Limits) -> Result<Self>;
 
+    /// Whether this output can be made: the format can hold its size, and it
+    /// stays within `max_job_memory`. No decoding, no waiting.
+    pub fn fits(&self, source: &ImageInfo, output: &Output) -> bool;
+
     /// Queues the image and resolves once the source is checked and decoded.
     pub async fn process<S>(&self, input: S, job: Job) -> Result<Processed>
     where
@@ -159,6 +163,8 @@ pub struct ImageInfo {
     pub format: SourceFormat,     // Jpeg | Png | Gif | Webp | Heic
     pub width: u32,
     pub height: u32,
+    pub alpha: bool,              // may be transparent, according to the header
+    pub decode_memory: u64,       // estimate for decoding and turning, see section 4
 }
 
 pub struct Processed {
@@ -178,7 +184,7 @@ pub struct ProcessedImage {
 
 - `ImageProcessor` is cheap to clone, and all clones share one queue. Create it **once** per process, otherwise the limits do not hold.
 - `TransformConfig` holds the settings of section 1. It is deserialized from the config and validated. `mode` and `formats` of a variant belong to `moxyd_core`.
-- If one output fails, the others are still returned.
+- If one output fails, the others are still returned. This includes outputs that are too large, see section 4.
 - An empty `outputs` is an error. For dimensions alone, use `probe`.
 
 **Streams are only the interface.** Image formats cannot be resized piece by piece here, so the crate holds the whole source, the decoded pixels and the encoded results in memory. The limits below keep this under control.
@@ -214,7 +220,7 @@ queue -> read input -> probe, check limits -> memory -> image thread
 - Reading the input takes at most `queue_timeout`, then the job fails with `Input`. A job holds its place in the queue while reading, so callers pass complete data, never the body of a client request.
 - Waiting for gates 2 and 3 takes at most `queue_timeout` in total, then the job fails with `Busy`.
 - The memory gate is fair. A large image is not overtaken forever by small ones.
-- An image whose estimate exceeds `max_job_memory` fails with `TooLarge` at once. Otherwise one large image could take all the memory, and because the gate is fair, everything behind it would wait too. With the default, at least two images fit.
+- No job takes more than `max_job_memory`, see below. Otherwise one large image could take all the memory, and because the gate is fair, everything behind it would wait too. With the default, at least two images fit.
 - `max_job_memory` limits how much one image can take, not how many large images arrive. Limits per user belong in front of moxyd.
 - Source files are not part of `max_memory`. Their worst case is `max_queue` × `max_size`, 320 MiB with the defaults and a 20 MiB `max_size`.
 - After decoding, a job returns the memory that it no longer needs, so that the next one can start earlier.
@@ -268,6 +274,17 @@ plus 2 MiB for fixed buffers
 
 These are the highest values measured on real photos plus 10%. Benchmarks repeat the measurement, and the memory test keeps the constants correct (section 9). D also takes into account sizes inside the file that differ from the size of the image, such as HEIC tiles, so a damaged file cannot make a decoder allocate much more than was estimated.
 
+**Too large for `max_job_memory`.** One heavy output does not stop the others:
+
+1. If the source has more than `max_pixels`, or decoding it does not fit, the whole job fails with `TooLarge`.
+2. An output that does not fit even alone gets its own `TooLarge`. The same goes for a side that the format cannot hold.
+3. If the others do not fit together, because all results stay in memory, the ones with the largest estimate, not counting the decoding, are left out until the rest fits. They get `TooLarge` too, although each of them would work in a job of its own.
+4. If no output is left, the job fails with `TooLarge` without decoding.
+
+`fits` answers steps 1 and 2 for one output, with the same formula, except for `max_pixels`, which belongs to the bucket. It knows only `ImageInfo`. The memory of decoding depends on details of the file, such as progressive JPEG or 16-bit PNG, so `probe` puts it into `ImageInfo::decode_memory`. A caller that stores `ImageInfo` can ask `fits` later without the file.
+
+Example with the defaults, a 48-megapixel iPhone photo in its original size: WebP at quality 85 needs about 800 MB and does not fit, JPEG needs about 220 MB and does.
+
 **The estimate is not a hard limit.** WebP needs more memory the more detail an image has. The constants cover real photos, but pure noise needs 21 bytes per pixel at quality 75 and 28 at quality 90. A hostile image can use about twice its estimate. Give the container about 2 × `max_memory` plus 0.5–1 GiB for source files and the server itself, 3 GiB with the defaults. A real limit needs separate processes, see [`PROCESSES_SPEC.md`](PROCESSES_SPEC.md).
 
 With the default `max_job_memory`:
@@ -291,7 +308,7 @@ The blocking pool is avoided because it has no priorities and is shared with fil
 
 - Decoders receive files from outside. Dimensions are checked against `max_pixels` before decoding, and decoders get their own allocation limits where they support them.
 - A panic in a codec fails only its own job and releases its permits. This needs `panic = "unwind"`; the crate does not compile with `panic = "abort"`.
-- An output side above the limit of the format (WebP 16383, JPEG and PNG 65535) is rejected with `TooLarge` before decoding. This can happen with a very long panorama.
+- An output side above the limit of the format (WebP 16383, JPEG and PNG 65535) is rejected with `TooLarge` before decoding, without stopping the other outputs. This can happen with a very long panorama.
 - A running codec cannot be stopped from outside. A file that is slow to decode holds its thread until it finishes.
 
 ## 6. Errors
@@ -317,6 +334,8 @@ The blocking pool is avoided because it has no priorities and is shared with fil
 - **Metadata:** no EXIF, GPS or ICC in any output.
 - **Memory:** see section 9.
 - **Limits:** with parallel jobs the limits hold; only the dedicated threads do image work; permits are released after success, error, panic and cancellation; `Busy` for a full queue and for the timeout.
+- **Too large outputs:** a small and a heavy one with a low `max_job_memory`: the small one is made, the heavy one gets `TooLarge`. Outputs that fit alone but not together: the heaviest is left out, whatever their order. Nothing fits: the job fails without decoding.
+- **`fits`** agrees with `process` for one output, for every format, with and without transparency, just below and just above the limit.
 - **Fingerprint:** fixed expected values. Any changed setting changes it.
 - **Real photos:** everything in `testdata/` (section 9) goes through every output format.
 

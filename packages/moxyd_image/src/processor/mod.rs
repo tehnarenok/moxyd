@@ -21,14 +21,14 @@ use tokio::{
 
 pub use self::pipeline::{fingerprint, plan};
 use self::{
-    pipeline::{FIXED_MEMORY, Pipeline, estimate, estimate_decoded},
+    pipeline::{FIXED_MEMORY, Pipeline, estimate, estimate_decoded, estimate_source, shape},
     worker::Workers,
 };
 use crate::{
     config::{Limits, TransformConfig},
     error::{BoxError, Error, Result},
-    formats::{Decoder, Header, ImageInfo, Inspected, OutputFormat, inspect},
-    image::{Image, Shape},
+    formats::{Decoder, ImageInfo, Inspected, OutputFormat, inspect},
+    image::Image,
     transform::{Orient, ToSrgb, Transform},
 };
 
@@ -50,7 +50,8 @@ pub struct Output {
 pub struct Processed {
     pub source: ImageInfo,
     /// Yields each result as soon as it is ready, not in the order of
-    /// `outputs`. An error belongs to one output, the others still follow.
+    /// `outputs`. An error belongs to one output, the others still follow. This
+    /// includes `TooLarge` for an output that does not fit.
     ///
     /// Results count towards `max_memory` until the last copy of their bytes is
     /// dropped. Write them with a timeout, and do not start another image while
@@ -212,6 +213,16 @@ impl ImageProcessor {
         })
     }
 
+    /// Whether `process` can make this output in a job of its own: the format can
+    /// hold its size, and it stays within `max_job_memory`. Decodes nothing and
+    /// never waits.
+    pub fn fits(&self, source: &ImageInfo, output: &Output) -> bool {
+        self.check_source(source).is_ok()
+            && Pipeline::new(output)
+                .and_then(|pipeline| self.check_output(source, &pipeline))
+                .is_ok()
+    }
+
     /// Queues the image and resolves once the source is checked and decoded.
     ///
     /// The job holds its place in the queue while it reads `input`, so pass data
@@ -259,19 +270,24 @@ impl ImageProcessor {
         pipelines: Vec<Pipeline>,
         max_pixels: u64,
     ) -> Result<Processed> {
-        let Inspected {
-            decoder,
-            header,
-            info,
-        } = source;
-        let memory = self.check(&header, &info, &pipelines, max_pixels)?;
+        let Inspected { decoder, info } = source;
+        let Checked {
+            indices,
+            pipelines,
+            refused,
+        } = self.check(&info, pipelines, max_pixels)?;
+        let memory = estimate(&info, &pipelines);
         let permits = self.inner.admit(queue, memory).await?;
 
         let (decoded, wait_decoded) = oneshot::channel();
         let (results, mut images) = mpsc::unbounded_channel();
+        for err in refused {
+            let _ = results.send(Err(err));
+        }
         let work = Work {
             data,
             decoder,
+            indices,
             pipelines,
             results,
         };
@@ -291,27 +307,69 @@ impl ImageProcessor {
         })
     }
 
-    /// Everything that can be refused before decoding. Returns the estimate.
+    /// Everything that can be refused before decoding. Fails if nothing is left
+    /// to do.
     fn check(
         &self,
-        header: &Header,
         source: &ImageInfo,
-        pipelines: &[Pipeline],
+        pipelines: Vec<Pipeline>,
         max_pixels: u64,
-    ) -> Result<u64> {
-        let pixels = header.shape.pixels();
+    ) -> Result<Checked> {
+        let pixels = source.pixels();
         if pixels > max_pixels {
             return Err(Error::TooLarge(format!(
                 "{pixels} pixels, the limit is {max_pixels}"
             )));
         }
+        self.check_source(source)?;
 
-        let shape = Shape::new(source.width, source.height, header.shape.alpha);
-        for pipeline in pipelines {
-            pipeline.plan(shape)?;
+        let mut checked = Checked::default();
+        for (index, pipeline) in pipelines.into_iter().enumerate() {
+            match self.check_output(source, &pipeline) {
+                Ok(()) => {
+                    checked.indices.push(index);
+                    checked.pipelines.push(pipeline);
+                }
+                Err(err) => checked.refused.push(err),
+            }
         }
 
-        let memory = estimate(header, pipelines);
+        // Each of them fits alone, but all results stay in memory. Without the
+        // heaviest ones, as many as possible are made.
+        while let Err(err) = self.check_memory(estimate(source, &checked.pipelines)) {
+            // Without decoding, which can need more than any output and would then
+            // make all of them equal.
+            let shape = shape(source);
+            let alone = checked
+                .pipelines
+                .iter()
+                .map(|pipeline| estimate_decoded(shape.bytes(), shape, [pipeline]));
+            let Some((heaviest, _)) = alone.enumerate().max_by_key(|(_, memory)| *memory) else {
+                return Err(err);
+            };
+            checked.indices.remove(heaviest);
+            checked.pipelines.remove(heaviest);
+            checked.refused.push(err);
+        }
+
+        match checked.pipelines.is_empty() {
+            true => Err(checked.refused.swap_remove(0)),
+            false => Ok(checked),
+        }
+    }
+
+    /// Whether the source can be decoded.
+    fn check_source(&self, source: &ImageInfo) -> Result<()> {
+        self.check_memory(estimate_source(source))
+    }
+
+    /// Whether this output can be made if there is no other.
+    fn check_output(&self, source: &ImageInfo, pipeline: &Pipeline) -> Result<()> {
+        pipeline.plan(shape(source))?;
+        self.check_memory(estimate(source, [pipeline]))
+    }
+
+    fn check_memory(&self, memory: u64) -> Result<()> {
         let limit = self.inner.limits.job_memory();
         if memory.div_ceil(MEMORY_UNIT) > limit / MEMORY_UNIT {
             return Err(Error::TooLarge(format!(
@@ -320,8 +378,18 @@ impl ImageProcessor {
                 limit >> 20
             )));
         }
-        Ok(memory)
+        Ok(())
     }
+}
+
+/// The outputs of a job, sorted out before decoding.
+#[derive(Default)]
+struct Checked {
+    /// Position of every pipeline in `Job::outputs`.
+    indices: Vec<usize>,
+    pipelines: Vec<Pipeline>,
+    /// One error for every output that is left out.
+    refused: Vec<Error>,
 }
 
 impl Inner {
@@ -382,6 +450,8 @@ async fn read(input: impl Stream<Item = Result<Bytes, BoxError>> + Send) -> Resu
 struct Work {
     data: Bytes,
     decoder: &'static dyn Decoder,
+    /// Position of every pipeline in `Job::outputs`.
+    indices: Vec<usize>,
     pipelines: Vec<Pipeline>,
     /// Closed when the caller is gone.
     results: mpsc::UnboundedSender<Result<ProcessedImage>>,
@@ -392,6 +462,7 @@ impl Work {
         let Self {
             data,
             decoder,
+            indices,
             pipelines,
             results,
         } = self;
@@ -466,7 +537,7 @@ impl Work {
                 };
 
                 Ok(ProcessedImage {
-                    index,
+                    index: indices[index],
                     width,
                     height,
                     size,

@@ -223,7 +223,8 @@ impl Verifier {
         params: &SignedParams,
         now: SystemTime,
     ) -> Result<UrlAccess> {
-        // Otherwise a value with slashes could spell the path of another object.
+        // Otherwise a value with line breaks could move the fields of the signed
+        // text and stand for another object.
         if path.validate().is_err() || path.name == UrlName::Template {
             return Err(Error::Malformed("not the path of a request"));
         }
