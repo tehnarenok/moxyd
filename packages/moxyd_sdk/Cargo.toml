@@ -7,29 +7,41 @@ license.workspace = true
 [features]
 default = ["client"]
 # Everything with requests: `exists`, `check_connection` and `upload`.
-client = ["dep:bytes", "dep:futures-util", "dep:reqwest", "dep:tokio", "uuid/serde", "uuid/v7"]
+client = ["dep:bytes", "dep:futures-util", "dep:reqwest", "dep:tokio", "dep:tracing", "uuid/serde", "uuid/v7"]
 # For an `endpoint` with `https`. Needs a C compiler.
 tls = ["client", "reqwest/rustls"]
+# Sends `traceparent`, so that moxyd goes on with the trace of the backend.
+otel = ["client", "dep:opentelemetry", "dep:tracing-opentelemetry"]
 
 [dependencies]
 bytes = { version = "1.12.2", optional = true }
 futures-util = { version = "0.3.34", default-features = false, features = ["std"], optional = true }
 moxyd_auth = { path = "../moxyd_auth", features = ["serde"] }
 moxyd_types = { path = "../moxyd_types", features = ["pattern"] }
+# Both must have the versions of the backend, otherwise nothing is sent.
+opentelemetry = { version = "0.32.0", default-features = false, features = ["trace"], optional = true }
 reqwest = { version = "0.13.5", default-features = false, features = ["stream"], optional = true }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.157"
 thiserror = "2.0.24"
 tokio = { version = "1.55.0", features = ["macros", "sync", "time"], optional = true }
+tracing = { version = "0.1.44", default-features = false, features = ["std"], optional = true }
+tracing-opentelemetry = { version = "0.33.0", default-features = false, optional = true }
 uuid = "1.29.0"
 
 [dev-dependencies]
 bytes = "1.12.2"
 cookie_store = { version = "0.22", default-features = false }
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
+opentelemetry_sdk = { version = "0.32.0", features = ["testing"] }
 tokio = { version = "1.55.0", features = ["io-util", "macros", "net", "rt-multi-thread", "test-util", "time"] }
+tracing-subscriber = { version = "0.3", features = ["registry", "fmt"] }
 url = "2"
 
 [[test]]
 name = "requests"
 required-features = ["client"]
+
+[[test]]
+name = "tracing"
+required-features = ["otel"]

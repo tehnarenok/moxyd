@@ -17,7 +17,7 @@ use moxyd_core::Core;
 use tokio::net::TcpListener;
 
 pub use config::{BucketHttp, Caching, Cdn, Cors, ProxyConfig};
-pub use error::{Error, Result};
+pub use error::{Error, ErrorCode, Result};
 pub use moxyd_auth::PublicUrl;
 pub use routes::PING;
 
@@ -95,6 +95,11 @@ impl fmt::Debug for Proxy {
             .finish_non_exhaustive()
     }
 }
+
+/// The code in the README.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;
 
 #[cfg(test)]
 mod tests;

@@ -1,7 +1,5 @@
 # moxyd_sdk specification
 
-Status: implemented, 2026-12-27.
-
 What a Rust backend uses to work with moxyd: upload URLs, cookies, URLs of objects with and without a signature, and uploads from the backend itself.
 
 | In scope | Out of scope |
@@ -320,6 +318,22 @@ moxyd still checks everything itself, as for a browser: the token, the detected 
 |---|---|---|
 | `client` | On | Everything with requests: `exists`, `check_connection` and `upload`, with `reqwest`. One feature for all three, because they need the same client. Without it, the SDK has no HTTP dependencies |
 | `tls` | Off | For an `endpoint` with `https`. Off, so that a backend in the same network needs no C compiler |
+| `otel` | Off | Sends `traceparent`, so that moxyd goes on with the trace of the backend |
+
+**Logs and spans.** Every call that asks moxyd has a span at `info` and a line in the log, with `tracing`:
+
+| Field | Example |
+|---|---|
+| Name of the span | `moxyd upload`, `moxyd exists`, `moxyd check_connection` |
+| `place` | `my-bucket/users/123` |
+| `object` | `my-bucket/users/123/images/01a2…`, the same text as in the log of moxyd |
+| `http.request.method`, `http.response.status_code` | `POST`, `415` |
+| `error.type` | `type_not_allowed`, the `error` of moxyd. Or `busy`, `body` (the stream of the backend failed), `request` (no answer), `not_sent` |
+
+- The lines are at `debug`, also for an error: the backend gets it and knows better what it means. Only an upload that is sent again after a broken connection is a `warn`.
+- **Never the URL,** a token or a signature.
+- What is calculated locally has none of them.
+- With `otel`, the header comes from the global propagator of `opentelemetry`, which the backend sets. Its versions of `opentelemetry` and `tracing-opentelemetry` must be the same as here, otherwise nothing is sent. Without `otel`, moxyd starts a trace of its own.
 
 ## 8. What other crates have for it
 
@@ -341,6 +355,7 @@ src/
   error/
   object/      Object, Url
   request/     section 7, feature `client`
+  trace/       logs and spans of section 7, feature `client`
   upload/      section 5, feature `client`
 ```
 
@@ -355,6 +370,7 @@ Those with the real binary are in `moxyd_cli`, `tests/suite/sdk.rs`, because Car
 - **`exists`:** 200, 404, 401, 500, a redirect, no answer.
 - **`upload`:** a stream with and without `size`, and one that is not `'static`, like a field of a form. A stream that fails at the beginning, in the middle and at the end leaves nothing. Refused in the middle of a slow stream: the error arrives before the stream ends. With a moxyd that stops reading, only the buffers of the system are filled. `send_bytes` with a connection that breaks after the last byte leaves one object.
 - **Secrets:** not in any error or `Debug`, also not in errors of `reqwest`.
+- **Logs and spans:** fields of a success, a retry and a refusal. `traceparent` in every request belongs to the span of the call. No secret in the log at `trace`, from no crate.
 - **Features:** builds without `client`, and then without `reqwest`.
 
 ## 11. Later

@@ -1,6 +1,6 @@
 # moxyd_image: images in separate processes
 
-Status: draft, 2026-12-26. Planned after v1. Until then images are processed on threads, as described in [`SPEC.md`](SPEC.md).
+Planned after v1. Until then images are processed on threads, as described in [`SPEC.md`](SPEC.md).
 
 **Goal:** process images from strangers safely.
 

@@ -8,6 +8,7 @@ use futures::{StreamExt, TryStreamExt, future::join, stream};
 use moxyd_image::{ImageInfo, Job, Processed, probe};
 use moxyd_storage::{BoxError, ObjectId, Part, TokenName};
 use tokio::time::timeout;
+use tracing::{Instrument, info_span};
 
 use super::{Input, MediaInfo, Uploaded, UploadedVariant};
 use crate::{
@@ -50,6 +51,7 @@ impl Inner {
             self.limits.image_upload_timeout,
             self.collect(size, &mut input),
         )
+        .instrument(info_span!("receive body"))
         .await
         .map_err(|_| Error::Timeout)??;
         let (size, hash) = input.finish();
@@ -176,12 +178,13 @@ impl Inner {
                     Err(err.into())
                 }
                 moxyd_image::Error::Busy => {
+                    tracing::debug!(%object, "too many images, the variants are made later");
                     lock(outcome).was_busy = true;
                     Ok(None)
                 }
                 err => {
                     let error = &err as &dyn std::error::Error;
-                    tracing::warn!(?object, error, "an upload goes on without its variants");
+                    tracing::warn!(%object, error, "an upload goes on without its variants");
                     Ok(None)
                 }
             },
@@ -215,7 +218,7 @@ impl Inner {
                         Err(err) if err.is_logged() => {}
                         Err(err) => {
                             let error = &err as &dyn std::error::Error;
-                            tracing::warn!(?object, error, "a variant was not stored");
+                            tracing::warn!(%object, error, "a variant was not stored");
                         }
                     }
                 })

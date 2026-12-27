@@ -22,6 +22,8 @@ pub struct Candidate {
 /// A variant of the config, ready to choose from.
 #[derive(Debug)]
 pub struct Choices {
+    /// Of the variant.
+    pub name: String,
     mode: Mode,
     /// Has every source format, and no list is empty.
     outputs: HashMap<SourceFormat, Vec<Arc<Candidate>>>,
@@ -62,6 +64,7 @@ impl Choices {
             outputs.insert(source, list);
         }
         Ok(Self {
+            name: name.into(),
             mode: variant.mode,
             outputs,
         })

@@ -28,3 +28,8 @@ pub use signer::Signer;
 pub use url::{Expected, ObjectPath, ObjectUrl, PublicUrl, ROOT, UploadPath, UrlName, Urls};
 pub use uuid::Uuid;
 pub use verifier::{DeleteAccess, ExistsAccess, ReadAccess, UrlAccess, Verifier, WriteAccess};
+
+/// The code in the README.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;

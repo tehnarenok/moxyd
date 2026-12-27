@@ -10,6 +10,7 @@ use moxyd_auth::UploadPath;
 use moxyd_image::ImageInfo;
 use moxyd_storage::{ObjectId, Part, TokenName, TokenUse};
 use tokio::time::sleep;
+use tracing::{debug, warn};
 
 use super::{MediaInfo, Unread, Uploaded};
 use crate::{
@@ -44,7 +45,10 @@ impl Claims {
                 claims: self,
                 token,
             }),
-            false => Err(Error::Busy),
+            false => {
+                debug!("an upload with the same token is running");
+                Err(Error::Busy)
+            }
         }
     }
 
@@ -92,6 +96,10 @@ impl Inner {
             }
             sleep(ANSWER_DELAY).await;
         }
+        warn!(
+            bucket = path.bucket,
+            "a write token was used, but its upload has left no object"
+        );
         Err(Error::AlreadyUsed)
     }
 

@@ -20,6 +20,11 @@ pub enum Error {
     InvalidConfig(String),
 }
 
+/// In the extensions of a response with an error: the same as `error` in its JSON.
+/// For logs and metrics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ErrorCode(pub &'static str);
+
 /// In seconds.
 const RETRY_AFTER_SECS: &str = "5";
 
@@ -187,6 +192,7 @@ impl IntoResponse for Refusal {
 
         let mut response = Response::new(Body::from(body));
         *response.status_mut() = self.status;
+        response.extensions_mut().insert(ErrorCode(self.error));
         let headers = response.headers_mut();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));

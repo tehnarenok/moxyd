@@ -8,7 +8,7 @@ use uuid::Uuid;
 pub(crate) use signed::{Form, SignedParams};
 
 use crate::{
-    access::{Scope, Target, media_name, parse_media},
+    access::{Scope, Target, parse_media},
     error::{Error, Result},
 };
 
@@ -347,7 +347,7 @@ fn area_after_bucket(tenant: Option<&Tenant>, media: MediaType) -> String {
     let mut path = String::new();
     let value = tenant.and_then(|tenant| tenant.value.as_deref());
     let segments = [tenant.map(|tenant| tenant.name.as_str()), value];
-    for segment in segments.into_iter().flatten().chain([media_name(media)]) {
+    for segment in segments.into_iter().flatten().chain([media.name()]) {
         path.push('/');
         path.push_str(segment);
     }
@@ -381,7 +381,7 @@ pub(crate) fn signed_text(
         tenant
             .and_then(|tenant| tenant.value.as_deref())
             .unwrap_or_default(),
-        media_name(object.media),
+        object.media.name(),
         &object.id.hyphenated().to_string(),
         name,
         key,

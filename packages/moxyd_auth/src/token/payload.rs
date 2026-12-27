@@ -10,8 +10,7 @@ use serde::{
 };
 
 use crate::access::{
-    Deletion, Grant, Param, Scope, Upload, media_name, parse_media, validate_area,
-    validate_exact_area,
+    Deletion, Grant, Param, Scope, Upload, parse_media, validate_area, validate_exact_area,
 };
 
 /// Stands for "any". Not a valid name or value.
@@ -117,7 +116,7 @@ impl Payload {
             ),
             Self::Write(upload, once) => Json::Write(Object(Write {
                 to: to_area(&upload.bucket, &upload.scope),
-                r#type: media_name(upload.media).into(),
+                r#type: upload.media.name().into(),
                 max_size: upload.max_size,
                 once: once.as_ref().map(|once| URL_SAFE_NO_PAD.encode(once.0)),
             })),

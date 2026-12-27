@@ -30,6 +30,15 @@ fn listen() -> (Log, tracing::subscriber::DefaultGuard) {
     (log, guard)
 }
 
+impl Log {
+    /// Warnings and errors.
+    fn problems(&self) -> Vec<(Level, Values)> {
+        let mut events = self.0.lock().unwrap().clone();
+        events.retain(|(level, _)| *level <= Level::WARN);
+        events
+    }
+}
+
 struct Fields(Values);
 
 impl Visit for Fields {
@@ -82,7 +91,7 @@ async fn the_log_names_the_image() {
     store.image_failed(&object, None, Image::Busy);
     store.image_failed(&object, None, Image::TooLarge("reason".into()));
 
-    let events = log.0.lock().unwrap();
+    let events = log.problems();
     let [(level, fields)] = &events[..] else {
         panic!("{events:#?}");
     };
@@ -109,7 +118,7 @@ async fn a_failed_variant_is_logged_once() {
     let (log, _guard) = listen();
     let area = area(USER, MediaType::Images);
     env.upload(&area, png(50, 50)).await.unwrap();
-    let events = log.0.lock().unwrap();
+    let events = log.problems();
     assert_eq!(events.len(), 1, "{events:#?}");
 }
 

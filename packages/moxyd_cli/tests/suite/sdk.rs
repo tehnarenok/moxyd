@@ -318,6 +318,82 @@ async fn uploads() {
     assert_eq!(files_in(&env), before);
 }
 
+/// What was given out before the server ended still works after it: objects, URLs,
+/// cookies and write tokens. A backend stores only ids.
+#[tokio::test(flavor = "multi_thread")]
+async fn after_a_restart() {
+    let env = Env::new();
+    let (files, images) = (MediaType::Files, MediaType::Images);
+    let places = |moxyd: &Moxyd| {
+        // Encrypted, and not encrypted.
+        let family = moxyd.bucket("family").unwrap().no_tenant().unwrap();
+        (family, user(moxyd, "1"))
+    };
+    let all_files = || crate::support::files(&env.path("storage"));
+
+    let server = env.serve();
+    let moxyd = sdk(&env, &server, |_| {});
+    let (family, user) = places(&moxyd);
+    let photo_url = family.upload_url(images, None, HOUR).unwrap();
+    let photo = server.upload(&photo_url, PHOTO);
+    let note_url = user.upload_url(files, None, HOUR).unwrap();
+    let note = server.upload(&note_url, PDF);
+    let unused_url = family.upload_url(images, None, HOUR).unwrap();
+    let (photo_id, note_id) = (new_id(&photo), new_id(&note));
+
+    let object = family.object(images, photo_id).unwrap();
+    let preview = object.variant("preview").unwrap();
+    let signed_preview = preview.signed(HOUR).unwrap();
+    // Made now, and stored in the background.
+    let made = server.get(&signed_preview, "").body;
+    assert!(made.starts_with(b"\xff\xd8"));
+    let signed_photo = object.orig().unwrap().signed(HOUR).unwrap();
+    let cookie = cookie(&moxyd.cookie([&family], HOUR).unwrap());
+    let note_object = user.object(files, note_id).unwrap();
+    let signed_note = note_object.orig().unwrap().signed(HOUR).unwrap();
+
+    let (code, output) = server.stop();
+    assert_eq!(code, 0, "{output}");
+    let mut stored = all_files();
+    // The second time, it is killed.
+    for _ in 0..2 {
+        let server = env.serve();
+        assert!(all_files() == stored, "the start has changed something");
+
+        assert_eq!(server.get(&signed_photo, "").body, PHOTO);
+        assert_eq!(
+            server.get(object.orig().unwrap().as_str(), &cookie).body,
+            PHOTO
+        );
+        assert_eq!(server.get(&signed_note, "").body, PDF);
+        assert_eq!(server.get(&signed_preview, "").body, made);
+        // Another address, and the ids from the database.
+        let moxyd = sdk(&env, &server, |_| {});
+        moxyd.check_connection().await.unwrap();
+        let (family, user) = places(&moxyd);
+        for object in [family.object(images, photo_id), user.object(files, note_id)] {
+            assert!(object.unwrap().exists().await.unwrap());
+        }
+
+        // The same answers, and nothing is stored again.
+        for (url, data, answer) in [(&photo_url, PHOTO, &photo), (&note_url, PDF, &note)] {
+            let again = server.request("POST", url, "", data);
+            assert_eq!(again.status, 200);
+            let json: serde_json::Value = serde_json::from_slice(&again.body).unwrap();
+            assert_eq!(json, *answer);
+        }
+        assert!(all_files() == stored, "something was stored again");
+
+        // Tokens that were not used still work, once.
+        let first = server.request("POST", &unused_url, "", PHOTO);
+        assert!([200, 201].contains(&first.status));
+        let id = new_id(&serde_json::from_slice(&first.body).unwrap());
+        assert_ne!(id, photo_id);
+        assert!(family.object(images, id).unwrap().exists().await.unwrap());
+        stored = all_files();
+    }
+}
+
 fn files_in(env: &Env) -> usize {
     files(&env.path("storage/moxyd_data")).len()
 }

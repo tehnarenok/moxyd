@@ -37,6 +37,17 @@ pub enum OutputFormat {
 
 impl SourceFormat {
     pub const ALL: [Self; 5] = [Self::Jpeg, Self::Png, Self::Gif, Self::Webp, Self::Heic];
+
+    /// In the config.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Jpeg => "jpeg",
+            Self::Png => "png",
+            Self::Gif => "gif",
+            Self::Webp => "webp",
+            Self::Heic => "heic",
+        }
+    }
 }
 
 impl OutputFormat {

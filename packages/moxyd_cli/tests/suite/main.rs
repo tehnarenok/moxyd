@@ -3,6 +3,7 @@
 
 mod config;
 mod diff;
+mod examples;
 mod export;
 mod sdk;
 mod serve;

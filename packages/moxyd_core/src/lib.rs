@@ -25,7 +25,9 @@ use bytes::Bytes;
 use futures::{Stream, stream::BoxStream};
 use moxyd_image::ImageProcessor;
 use moxyd_storage::Storage;
+use moxyd_types::{metric, metrics::Counted};
 use tokio::sync::{Semaphore, oneshot};
+use tracing::{Instrument, field::Empty, info_span};
 
 pub use access::{Credentials, GrantedBy};
 pub use config::{
@@ -89,19 +91,17 @@ impl Core {
             let reason = "`storage` has other buckets than `buckets`";
             return Err(Error::InvalidConfig(reason.into()));
         }
-        let upload_memory = Memory::new("upload_memory", limits.upload_memory)?;
-        let source_memory = Memory::new("source_memory", limits.source_memory)?;
+        let upload_memory = Memory::new("limits.upload_memory", limits.upload_memory)?;
+        let source_memory = Memory::new("limits.source_memory", limits.source_memory)?;
         for (name, bucket) in &buckets {
             let Some(images) = &bucket.images else {
                 continue;
             };
-            for (setting, memory) in [
-                ("upload_memory", &upload_memory),
-                ("source_memory", &source_memory),
-            ] {
+            for memory in [&upload_memory, &source_memory] {
                 if !memory.can_hold(images.max_size) {
                     return Err(Error::InvalidConfig(format!(
-                        "bucket {name:?}: `images.max_size` must not be above `{setting}`"
+                        "bucket {name:?}: `images.max_size` must not be above `{}`",
+                        memory.name
                     )));
                 }
             }
@@ -187,13 +187,23 @@ impl Core {
         let input = Input::new(body, inner.limits.upload_idle_timeout, allowed.max_size);
         let (sender, result) = oneshot::channel();
         let (task, area) = (inner.clone(), area.clone());
-        inner.tasks.spawn(async move {
+        let span = info_span!(
+            "upload",
+            bucket = area.bucket,
+            media = area.media.name(),
+            object = Empty,
+            result = Empty,
+            otel.status_code = Empty,
+        );
+        let work = async move {
+            let _active = Counted::new(|change| metric!(counter.moxyd.upload.active = change));
             let result = task
                 .upload(area, allowed.rules, allowed.once, size, input)
                 .await;
             // Nobody is there if the client went away.
             let _ = sender.send(result);
-        })?;
+        };
+        inner.tasks.spawn(work.instrument(span))?;
         // Only fails if `shutdown` stopped the task.
         result.await.unwrap_or(Err(Error::Busy))
     }

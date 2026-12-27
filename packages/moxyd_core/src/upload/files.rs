@@ -23,7 +23,8 @@ impl Inner {
     ) -> Result<Uploaded> {
         // Before the body is read. Nobody waits: a slow client could hold up all
         // the others.
-        let _permit = self.file_uploads.try_acquire().map_err(|_| Error::Busy)?;
+        let permit = self.file_uploads.try_acquire();
+        let _permit = permit.map_err(|_| Error::busy("limits.file_uploads"))?;
 
         let mut head = BytesMut::new();
         while head.len() < HEAD_LEN

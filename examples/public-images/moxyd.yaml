@@ -1,0 +1,25 @@
+# Images of a blog or a shop. Everybody can see them, only you can upload.
+server:
+  listen: 127.0.0.1:8080
+  public_url: { base: "http://localhost:8080" }   # later https://media.example.com
+
+storages:
+  main: { type: fs, path: ./data }
+
+issuers:
+  editor:
+    keys: [{ id: editor-1, secret: "${EDITOR_SECRET}" }]
+    allow: [{ bucket: blog, no_tenant: true, ops: [write, write_many] }]
+
+buckets:
+  blog:
+    storage: main
+    access: public
+    max_age: 30d                 # how long browsers and CDNs keep them
+    images:
+      enabled: true
+      variants:
+        # Cut to a square, for lists.
+        small: { width: 320, height: 320, fit: cover, mode: default_sync, formats: { png: [webp, png], "*": [webp, jpeg] } }
+        # Not larger than this, for articles.
+        large: { width: 1600, height: 1600, fit: inside, mode: lazy, formats: { png: [webp, png], "*": [webp, jpeg] } }

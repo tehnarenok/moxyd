@@ -147,6 +147,7 @@ async fn read_file(
             return Err(err);
         }
 
+        tracing::debug!(object = %key.object, part = ?key.part, "replaced while it was read, reading again");
         file.meta = meta;
         attempt += 1;
     }

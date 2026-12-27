@@ -1,7 +1,5 @@
 # moxyd specification
 
-Status: draft, 2026-12-24
-
 moxyd is a media proxy in front of object storage. It stores uploads, converts images into variants defined in config, and authorizes requests offline.
 
 The first real use is a private family archive: photos and documents that must stay confidential and must not be lost.
@@ -634,7 +632,7 @@ The file has the format above, with a uuid of zeros, the file name `_key` and th
 - **moxyd needs a reverse proxy for TLS, and it should buffer requests**: receive an upload completely before it passes it on. Otherwise slow clients hold memory of moxyd, and can use up `upload_memory` and `file_uploads`. nginx does it by default (`proxy_request_buffering on`), Caddy and Traefik only if it is turned on.
 - One upload of a file to S3 collects 5 MiB in memory, so `file_uploads: 32` is at most 160 MiB. A file can have up to about 48 GiB.
 - Graceful shutdown (in `moxyd_proxy`): on SIGTERM, stop accepting requests, finish the current ones within a time limit, then exit.
-- OpenTelemetry logs, metrics and traces, exported over OTLP (set up in `moxyd_cli` with `tracing-utils`). Tokens, signatures and keys never appear in them.
+- Logs as JSON, and OpenTelemetry logs and traces, exported over OTLP. Metrics are recorded, their export comes later. All of them are listed in the [spec of `moxyd_cli`](packages/moxyd_cli/SPEC.md), section 6. Tokens, signatures and keys never appear in them.
 
 ## 10. Plan
 

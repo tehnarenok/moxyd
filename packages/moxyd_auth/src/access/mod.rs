@@ -147,15 +147,8 @@ pub(crate) fn validate_exact_area(bucket: &str, scope: &Scope) -> Result<()> {
 }
 
 /// In URLs and in tokens.
-pub(crate) fn media_name(media: MediaType) -> &'static str {
-    match media {
-        MediaType::Files => "files",
-        MediaType::Images => "images",
-    }
-}
-
 pub(crate) fn parse_media(name: &str) -> Option<MediaType> {
     [MediaType::Files, MediaType::Images]
         .into_iter()
-        .find(|&media| media_name(media) == name)
+        .find(|media| media.name() == name)
 }

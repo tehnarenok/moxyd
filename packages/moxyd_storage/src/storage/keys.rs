@@ -2,6 +2,7 @@
 //! See the root `SPEC.md`, section 8.
 
 use tokio::time::sleep;
+use tracing::{info, warn};
 
 use super::backend::Backend;
 use crate::{
@@ -15,7 +16,7 @@ use crate::{
 /// files that are missing are written.
 pub async fn check(name: &str, backend: &Backend, keys: &Keyring, create: bool) -> Result<()> {
     for id in keys.ids() {
-        check_key(backend, keys, id, create)
+        check_key(name, backend, keys, id, create)
             .await
             .map_err(|err| match err {
                 Error::Backend(source) => Error::Unavailable {
@@ -32,7 +33,13 @@ pub async fn check(name: &str, backend: &Backend, keys: &Keyring, create: bool) 
     Ok(())
 }
 
-async fn check_key(backend: &Backend, keys: &Keyring, id: u32, create: bool) -> Result<()> {
+async fn check_key(
+    storage: &str,
+    backend: &Backend,
+    keys: &Keyring,
+    id: u32,
+    create: bool,
+) -> Result<()> {
     let path = join([backend.prefix.as_str(), KEYS_DIR, &id.to_string()]);
     let mut attempt = 1;
     loop {
@@ -46,12 +53,24 @@ async fn check_key(backend: &Backend, keys: &Keyring, id: u32, create: bool) -> 
                 }
                 // Left behind by a crash.
                 KeyCheck::Unfinished if create => {
+                    warn!(
+                        storage,
+                        key_id = id,
+                        "the check of the encryption key was not finished, writing it again"
+                    );
                     backend.replace(&path, keys.new_check(id)?).await?;
                 }
                 KeyCheck::Unfinished => return Ok(()),
             },
             None if create => {
-                backend.create_new(&path, keys.new_check(id)?).await?;
+                // From now on, another key with this id is refused.
+                if backend.create_new(&path, keys.new_check(id)?).await? {
+                    info!(
+                        storage,
+                        key_id = id,
+                        "a new encryption key for this storage"
+                    );
+                }
             }
             None => return Ok(()),
         }

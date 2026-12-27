@@ -34,3 +34,8 @@ pub mod internals {
 
 #[cfg(panic = "abort")]
 compile_error!("moxyd_image needs panic = \"unwind\": it catches panics of codecs");
+
+/// The code in the README.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;

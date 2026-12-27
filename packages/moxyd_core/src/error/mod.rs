@@ -57,6 +57,12 @@ pub enum Error {
 }
 
 impl Error {
+    /// `Busy`, because of a setting. Whoever runs moxyd can raise it.
+    pub(crate) fn busy(limit: &'static str) -> Self {
+        tracing::warn!(limit, "too busy");
+        Self::Busy
+    }
+
     pub(crate) fn input(source: BoxError) -> Self {
         Self::Input(source.into())
     }

@@ -76,6 +76,10 @@ impl Pipeline {
         }
     }
 
+    pub fn format(&self) -> OutputFormat {
+        self.encoder.format()
+    }
+
     #[cfg(test)]
     pub fn push_shared(&mut self, transform: Box<dyn Transform>) {
         self.shared.push(transform);

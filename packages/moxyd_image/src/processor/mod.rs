@@ -7,6 +7,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     pin::pin,
     sync::Arc,
+    time::Instant,
 };
 
 use bytes::Bytes;
@@ -14,10 +15,15 @@ use futures::{
     Stream, StreamExt,
     stream::{self, BoxStream},
 };
+use moxyd_types::{
+    metric,
+    metrics::{Counted, millis},
+};
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
     time::timeout,
 };
+use tracing::{Instrument, Span, debug, field::Empty, info_span};
 
 pub use self::pipeline::{fingerprint, plan};
 use self::{
@@ -109,14 +115,26 @@ struct Inner {
 
 /// One of the `max_queue` places for an image. See [`ImageProcessor::place`].
 #[derive(Debug)]
-pub struct Place(OwnedSemaphorePermit);
+pub struct Place {
+    _permit: OwnedSemaphorePermit,
+    _counted: Counted,
+}
+
+impl Place {
+    fn new(permit: OwnedSemaphorePermit) -> Self {
+        Self {
+            _permit: permit,
+            _counted: Counted::new(|change| metric!(counter.moxyd.image.queued = change)),
+        }
+    }
+}
 
 /// Permits are counted in `u32`, so bytes would end at 4 GiB.
 const MEMORY_UNIT: u64 = 1024;
 
 /// Go with the work and are released when it really ends.
 struct Permits {
-    _queue: OwnedSemaphorePermit,
+    _place: Place,
     memory: OwnedSemaphorePermit,
     _job: OwnedSemaphorePermit,
 }
@@ -239,8 +257,12 @@ impl ImageProcessor {
         S: Stream<Item = Result<Bytes, BoxError>> + Send,
     {
         let queue = self.inner.queue.clone();
-        self.process_when(|| queue.try_acquire_owned().ok().map(Place), input, job)
-            .await
+        self.process_when(
+            || queue.try_acquire_owned().ok().map(Place::new),
+            input,
+            job,
+        )
+        .await
     }
 
     /// Waits for a place in the queue, first come, first served, and as long as
@@ -250,7 +272,7 @@ impl ImageProcessor {
         let queue = self.inner.queue.clone();
         // The semaphore is never closed.
         let place = queue.acquire_owned().await;
-        place.map(Place).map_err(|_| Error::Busy)
+        place.map(Place::new).map_err(|_| Error::Busy)
     }
 
     /// Like [`process`](Self::process), with a place from [`place`](Self::place).
@@ -261,7 +283,39 @@ impl ImageProcessor {
         self.process_when(|| Some(place), input, job).await
     }
 
+    /// With a span for the whole job. It ends when the last output is made.
     async fn process_when<S>(
+        &self,
+        place: impl FnOnce() -> Option<Place>,
+        input: S,
+        job: Job,
+    ) -> Result<Processed>
+    where
+        S: Stream<Item = Result<Bytes, BoxError>> + Send,
+    {
+        let span = info_span!(
+            "process image",
+            // Signed, because the export writes unsigned numbers as text.
+            outputs = job.outputs.len() as i64,
+            source.format = Empty,
+            source.width = Empty,
+            source.height = Empty,
+            memory_mib = Empty,
+            result = Empty,
+        );
+        let processed = self.process_in_span(place, input, job);
+        let processed = processed.instrument(span.clone()).await;
+
+        let result = match &processed {
+            Ok(_) => "ok",
+            Err(err) => err.outcome(),
+        };
+        span.record("result", result);
+        metric!(monotonic_counter.moxyd.image.jobs = 1_u64, result);
+        processed
+    }
+
+    async fn process_in_span<S>(
         &self,
         place: impl FnOnce() -> Option<Place>,
         input: S,
@@ -279,7 +333,7 @@ impl ImageProcessor {
             return Err(Error::config("a job needs at least one output"));
         }
 
-        let Place(queue) = place().ok_or(Error::Busy)?;
+        let place = place().ok_or(Error::Busy)?;
         let data = timeout(self.inner.limits.queue_timeout, read(input))
             .await
             .map_err(|_| {
@@ -288,31 +342,40 @@ impl ImageProcessor {
             })??;
 
         let source = inspect(&data)?;
-        self.start(queue, data, source, pipelines, job.max_pixels)
+        self.start(place, data, source, pipelines, job.max_pixels)
             .await
     }
 
     /// Everything after the source is read and recognised.
     async fn start(
         &self,
-        queue: OwnedSemaphorePermit,
+        place: Place,
         data: Bytes,
         source: Inspected,
         pipelines: Vec<Pipeline>,
         max_pixels: u64,
     ) -> Result<Processed> {
         let Inspected { decoder, info } = source;
+        let span = Span::current();
+        span.record("source.format", info.format.name());
+        span.record("source.width", i64::from(info.width));
+        span.record("source.height", i64::from(info.height));
         let Checked {
             indices,
             pipelines,
             refused,
         } = self.check(&info, pipelines, max_pixels)?;
         let memory = estimate(&info, &pipelines);
-        let permits = self.inner.admit(queue, memory).await?;
+        span.record("memory_mib", (memory >> 20) as i64);
+        let permits = self.inner.admit(place, memory).await?;
 
         let (decoded, wait_decoded) = oneshot::channel();
         let (results, mut images) = mpsc::unbounded_channel();
         for err in refused {
+            debug!(
+                error = &err as &dyn std::error::Error,
+                "an output is left out"
+            );
             let _ = results.send(Err(err));
         }
         let work = Work {
@@ -324,7 +387,9 @@ impl ImageProcessor {
         };
         self.inner.workers.send(move || {
             let mut permits = permits;
-            work.run(decoded, &mut permits);
+            let _running = Counted::new(|change| metric!(counter.moxyd.image.running = change));
+            // Otherwise the steps on this thread would not belong to the job.
+            span.in_scope(|| work.run(decoded, &mut permits));
         });
 
         // Only a panic outside of the codecs drops the sender.
@@ -426,25 +491,32 @@ struct Checked {
 impl Inner {
     /// Gates 2 and 3, always in this order: who holds memory waits only for a
     /// thread, and those always become free.
-    async fn admit(&self, queue: OwnedSemaphorePermit, memory: u64) -> Result<Permits> {
+    async fn admit(&self, place: Place, memory: u64) -> Result<Permits> {
         let units = u32::try_from(memory.div_ceil(MEMORY_UNIT))
             .map_err(|_| Error::TooLarge("estimate out of range".into()))?;
 
         let wait = async {
             // The semaphores are never closed.
-            let memory = self.memory.clone().acquire_many_owned(units).await.ok()?;
-            let job = self.jobs.clone().acquire_owned().await.ok()?;
+            let memory = self.memory.clone().acquire_many_owned(units);
+            let memory = memory
+                .instrument(info_span!("wait for memory"))
+                .await
+                .ok()?;
+            let job = self.jobs.clone().acquire_owned();
+            let job = job.instrument(info_span!("wait for a thread")).await.ok()?;
             Some(Permits {
-                _queue: queue,
+                _place: place,
                 memory,
                 _job: job,
             })
         };
-        timeout(self.limits.queue_timeout, wait)
+        let begin = Instant::now();
+        let permits = timeout(self.limits.queue_timeout, wait)
             .await
             .ok()
-            .flatten()
-            .ok_or(Error::Busy)
+            .flatten();
+        metric!(histogram.moxyd.image.wait_ms = millis(begin.elapsed()));
+        permits.ok_or(Error::Busy)
     }
 }
 
@@ -501,7 +573,12 @@ impl Work {
             return;
         }
 
-        let source = guard(|| prepare(decoder, &data));
+        let format = decoder.format().name();
+        let begin = Instant::now();
+        let source = info_span!("decode", format).in_scope(|| guard(|| prepare(decoder, &data)));
+        let duration_ms = millis(begin.elapsed());
+        debug!(format, duration_ms, "decoded an image");
+        metric!(histogram.moxyd.image.decode_ms = duration_ms, format);
         drop(data);
         let source = match source {
             Ok(source) => source,
@@ -534,7 +611,11 @@ impl Work {
             if !matches!(&current, Some((shared, _)) if keys[*shared] == keys[index]) {
                 // Freed before the next one is made.
                 drop(current.take());
-                match guard(|| pipeline.transform(&source, || results.is_closed())) {
+                let begin = Instant::now();
+                let image = info_span!("transform")
+                    .in_scope(|| guard(|| pipeline.transform(&source, || results.is_closed())));
+                metric!(histogram.moxyd.image.transform_ms = millis(begin.elapsed()));
+                match image {
                     Ok(Some(image)) => current = Some((index, image)),
                     Ok(None) => return,
                     Err(err) => {
@@ -550,7 +631,7 @@ impl Work {
                 continue;
             };
 
-            let result = guard(|| pipeline.encode(image)).and_then(|mut bytes| {
+            let result = encode(pipeline, image).and_then(|mut bytes| {
                 bytes.shrink_to_fit();
                 let size = bytes.len() as u64;
                 let (width, height) = image.shape().size();
@@ -578,6 +659,29 @@ impl Work {
             let _ = results.send(result);
         }
     }
+}
+
+/// With a span and a metric.
+fn encode(pipeline: &Pipeline, image: &Image) -> Result<Vec<u8>> {
+    let format = pipeline.format().name();
+    let (width, height) = image.shape().size();
+    let span = info_span!(
+        "encode",
+        format,
+        width = i64::from(width),
+        height = i64::from(height),
+        size = Empty,
+    )
+    .entered();
+    let begin = Instant::now();
+    let result = guard(|| pipeline.encode(image));
+
+    let duration_ms = millis(begin.elapsed());
+    let size = result.as_ref().ok().map(|bytes| bytes.len() as i64);
+    span.record("size", size);
+    debug!(format, width, height, size, duration_ms, "encoded an image");
+    metric!(histogram.moxyd.image.encode_ms = duration_ms, format);
+    result
 }
 
 /// The steps that all outputs share.

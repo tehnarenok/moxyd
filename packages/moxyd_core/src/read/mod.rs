@@ -17,7 +17,7 @@ use futures::{
     stream::{self, BoxStream},
 };
 use moxyd_storage::{MediaType, ObjectId, ObjectKey, Part};
-use moxyd_types::ORIG_NAME;
+use moxyd_types::{ORIG_NAME, metric};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -144,6 +144,15 @@ impl Inner {
         wanted: Wanted,
         max_pixels: u64,
     ) -> Result<Read> {
+        let (bucket, variant) = (object.bucket.clone(), wanted.choices.name.clone());
+        let count = |source: &'static str| {
+            metric!(
+                monotonic_counter.moxyd.variant.reads = 1_u64,
+                bucket,
+                variant,
+                source,
+            );
+        };
         let mut meta = None;
         let mut candidate = match wanted.known() {
             Some(candidate) => candidate,
@@ -173,7 +182,10 @@ impl Inner {
 
             let key = key(&object, Part::Variant(candidate.file.clone()));
             match self.store.read(&key, ..).await {
-                Ok(file) => return Ok(found(file.size, file.body)),
+                Ok(file) => {
+                    count("storage");
+                    return Ok(found(file.size, file.body));
+                }
                 Err(Error::NotFound) => {}
                 Err(err) => return Err(err),
             }
@@ -187,6 +199,7 @@ impl Inner {
             };
             match self.generate(generation).await? {
                 Outcome::Image(image) => {
+                    count("made");
                     let body = stream::iter(image.chunks.into_iter().map(Ok)).boxed();
                     return Ok(found(image.size, body));
                 }

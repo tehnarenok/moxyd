@@ -179,7 +179,7 @@ fn variant(old: &Variant, new: &Variant, path: &str, changes: &mut Changes) {
         let of = match is_left {
             true => {
                 let sources = gone.iter().filter(|(name, _)| *name == format);
-                let names = sources.map(|(_, source)| format!("{source:?}").to_lowercase());
+                let names = sources.map(|(_, source)| source.name());
                 format!(" of {} images", names.collect::<Vec<_>>().join(", "))
             }
             false => String::new(),

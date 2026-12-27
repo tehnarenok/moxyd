@@ -1,0 +1,72 @@
+{
+  "version": 1,
+  "key_id": "backend-1",
+  "cookie": "moxyd_token",
+  "max_lifetime": {
+    "read": 86400,
+    "read_url": 604800,
+    "write": 3600
+  },
+  "buckets": {
+    "app": {
+      "public_url": {
+        "base": "http://localhost:8080",
+        "with_moxyd": true
+      },
+      "files": {},
+      "images": {
+        "variants": {
+          "large": [
+            "jpeg",
+            "png",
+            "webp"
+          ],
+          "small": [
+            "jpeg",
+            "png",
+            "webp"
+          ]
+        }
+      },
+      "tenants": {
+        "avatars": {
+          "parameter": {
+            "name": "user_id",
+            "pattern": "[0-9]{1,20}"
+          },
+          "public": true,
+          "serve_orig": false,
+          "ops": [
+            "write"
+          ]
+        },
+        "documents": {
+          "parameter": {
+            "name": "user_id",
+            "pattern": "[0-9]{1,20}"
+          },
+          "public": false,
+          "serve_orig": true,
+          "ops": [
+            "read",
+            "read_url",
+            "write"
+          ]
+        },
+        "reports": {
+          "parameter": {
+            "name": "user_id",
+            "pattern": "[0-9]{1,20}"
+          },
+          "public": false,
+          "serve_orig": false,
+          "ops": [
+            "read",
+            "read_url",
+            "write"
+          ]
+        }
+      }
+    }
+  }
+}

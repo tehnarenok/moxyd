@@ -1,3 +1,5 @@
+use std::fmt;
+
 use uuid::{Uuid, Variant};
 
 use crate::names::{is_name, is_value};
@@ -24,6 +26,16 @@ pub struct Tenant {
 pub enum MediaType {
     Files,
     Images,
+}
+
+impl MediaType {
+    /// In URLs, in tokens and in the config.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Files => "files",
+            Self::Images => "images",
+        }
+    }
 }
 
 /// Which field of an [`ObjectId`] is wrong. Every crate turns it into its own
@@ -60,9 +72,47 @@ impl ObjectId {
     }
 }
 
+/// As in URLs: `my-bucket/users/123/images/<id>`. For logs.
+impl fmt::Display for ObjectId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/", self.bucket)?;
+        if let Some(tenant) = &self.tenant {
+            write!(f, "{}/", tenant.name)?;
+            if let Some(value) = &tenant.value {
+                write!(f, "{value}/")?;
+            }
+        }
+        write!(f, "{}/{}", self.media.name(), self.id.hyphenated())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_is_like_the_url() {
+        let id = "01a2a995-da60-7abc-8def-0123456789ab";
+        let tenant = |value: Option<&str>| {
+            Some(Tenant {
+                name: "users".into(),
+                value: value.map(Into::into),
+            })
+        };
+        for (tenant, media, expected) in [
+            (None, MediaType::Files, "b/files/"),
+            (tenant(None), MediaType::Images, "b/users/images/"),
+            (tenant(Some("1")), MediaType::Files, "b/users/1/files/"),
+        ] {
+            let object = ObjectId {
+                bucket: "b".into(),
+                tenant,
+                media,
+                id: id.parse().unwrap(),
+            };
+            assert_eq!(object.to_string(), format!("{expected}{id}"));
+        }
+    }
 
     #[test]
     fn validation_covers_every_field() {

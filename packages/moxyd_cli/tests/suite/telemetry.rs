@@ -1,4 +1,6 @@
 use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::SocketAddr,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -14,11 +16,12 @@ use opentelemetry_proto::tonic::{
             trace_service_server::{TraceService, TraceServiceServer},
         },
     },
+    common::v1::any_value,
     trace::v1::Span,
 };
 use tokio::{net::TcpListener, runtime::Runtime};
 use tokio_stream::wrappers::TcpListenerStream;
-use tonic::{Request, Response, Status, transport::Server};
+use tonic::{Request, Response, Status};
 
 use crate::support::*;
 
@@ -32,6 +35,31 @@ struct Collector(Arc<Mutex<Collected>>);
 struct Collected {
     logs: Vec<ExportLogsServiceRequest>,
     traces: Vec<ExportTraceServiceRequest>,
+}
+
+impl Collected {
+    fn spans(&self) -> Vec<&Span> {
+        self.traces
+            .iter()
+            .flat_map(|request| &request.resource_spans)
+            .flat_map(|resource| &resource.scope_spans)
+            .flat_map(|scope| &scope.spans)
+            .collect()
+    }
+}
+
+/// Works as long as the runtime lives.
+fn collector() -> (Runtime, Collector, SocketAddr) {
+    let runtime = Runtime::new().unwrap();
+    let collector = Collector::default();
+    let listener = runtime.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tonic::transport::Server::builder()
+        .add_service(LogsServiceServer::new(collector.clone()))
+        .add_service(TraceServiceServer::new(collector.clone()))
+        .serve_with_incoming(TcpListenerStream::new(listener));
+    runtime.spawn(server);
+    (runtime, collector, address)
 }
 
 #[tonic::async_trait]
@@ -62,16 +90,7 @@ fn hex(bytes: &[u8]) -> String {
 
 #[test]
 fn collector_gets_everything() {
-    let runtime = Runtime::new().unwrap();
-    let collector = Collector::default();
-    let listener = runtime.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = Server::builder()
-        .add_service(LogsServiceServer::new(collector.clone()))
-        .add_service(TraceServiceServer::new(collector.clone()))
-        .serve_with_incoming(TcpListenerStream::new(listener));
-    runtime.spawn(server);
-
+    let (_runtime, collector, address) = collector();
     let mut env = Env::new();
     env.set("OTEL_EXPORTER_OTLP_ENDPOINT", &format!("http://{address}"));
     let moxyd = env.serve();
@@ -104,13 +123,8 @@ fn collector_gets_everything() {
         assert!(logs.contains(&format!("{message:?}")), "{message}: {logs}");
     }
 
-    let spans: Vec<&Span> = collected
-        .traces
-        .iter()
-        .flat_map(|request| &request.resource_spans)
-        .flat_map(|resource| &resource.scope_spans)
-        .flat_map(|scope| &scope.spans)
-        .collect();
+    let mut spans = collected.spans();
+    spans.retain(|span| span.name == "GET");
     // None for `/ping`.
     assert_eq!(spans.len(), 2, "{spans:?}");
     let ids = |span: &Span| (hex(&span.trace_id), hex(&span.parent_span_id));
@@ -118,7 +132,6 @@ fn collector_gets_everything() {
     assert_ne!(ids(spans[1]).0, TRACE);
     assert_eq!(ids(spans[1]).1, "");
     let span = format!("{:?}", spans[0]);
-    assert_eq!(spans[0].name, "GET");
     for value in [
         &format!("{path:?}"),
         "http.response.status_code",
@@ -205,4 +218,160 @@ fn filters() {
     process.signal("TERM");
     let (code, output) = process.wait();
     assert_eq!((code, &*output), (0, ""));
+}
+
+const PHOTO: &[u8] = include_bytes!("../../../moxyd_image/tests/fixtures/progressive.jpg");
+
+fn spec() -> String {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/SPEC.md");
+    std::fs::read_to_string(path).unwrap()
+}
+
+/// `family` with one variant that is made at the upload, and one at the first
+/// request.
+fn image_config() -> String {
+    let variants = "      variants:\n";
+    assert_eq!(CONFIG.matches(variants).count(), 1);
+    let small = "        small: { width: 32, mode: sync, formats: { \"*\": [webp] } }\n";
+    CONFIG.replace(variants, &format!("{variants}{small}"))
+}
+
+/// Uploads an image, and reads both variants.
+fn upload_and_read(env: &Env, server: &Server) {
+    let url = env.token(&["write", "family", "images", "--url"]);
+    let answer = server.upload(&url, PHOTO);
+    let template = answer["url_template"].as_str().unwrap();
+    let url = env.token(&["url", template]);
+    for variant in ["small", "preview"] {
+        let url = url.replace("{variant}", variant);
+        assert_eq!(server.get(&url, "").status, 200);
+    }
+}
+
+/// The spans of every request are those in the spec.
+#[test]
+fn spans() {
+    let (_runtime, collector, address) = collector();
+    let mut env = Env::with(&image_config());
+    env.set("OTEL_EXPORTER_OTLP_ENDPOINT", &format!("http://{address}"));
+    let server = env.serve();
+    upload_and_read(&env, &server);
+    assert_eq!(server.stop().0, 0);
+
+    let collected = collector.0.lock().unwrap();
+    let mut children = BTreeMap::<_, Vec<&Span>>::new();
+    for span in collected.spans() {
+        children.entry(&span.parent_span_id).or_default().push(span);
+    }
+    fn add(
+        tree: &mut String,
+        spans: &BTreeMap<&Vec<u8>, Vec<&Span>>,
+        parent: &Vec<u8>,
+        depth: usize,
+    ) {
+        let mut own = spans.get(parent).cloned().unwrap_or_default();
+        own.sort_by_key(|span| span.start_time_unix_nano);
+        for span in own {
+            let attribute = |name: &str| {
+                let found = span.attributes.iter().find(|found| found.key == name)?;
+                match found.value.as_ref()?.value.as_ref()? {
+                    any_value::Value::StringValue(text) => Some(text.clone()),
+                    _ => None,
+                }
+            };
+            let part = attribute("part").map(|part| match &*part {
+                "Orig" => "original".into(),
+                "Meta" => "metadata".into(),
+                _ => "variant".to_owned(),
+            });
+            let part = part.map(|part| format!(": {part}")).unwrap_or_default();
+            *tree += &format!("{}{}{part}\n", "  ".repeat(depth), span.name);
+            add(tree, spans, &span.span_id, depth + 1);
+        }
+    }
+    let mut tree = String::new();
+    add(&mut tree, &children, &vec![], 0);
+    println!("{tree}");
+    let spec = spec();
+    let expected = spec.split("```text spans\n").nth(1).unwrap();
+    assert_eq!(tree, expected.split("```").next().unwrap());
+
+    // The request that waits is linked to the task that makes the variant.
+    let named = |name: &str| {
+        let mut found = collected
+            .spans()
+            .into_iter()
+            .filter(|span| span.name == name);
+        (found.next().unwrap(), found.next()).0
+    };
+    let (wait, make) = (named("wait for variant"), named("make variant"));
+    assert_eq!(wait.links.len(), 1);
+    assert_eq!(wait.links[0].span_id, make.span_id);
+}
+
+/// The table in the spec has every metric, with its attributes.
+#[test]
+fn metrics() {
+    let mut env = Env::with(&image_config());
+    // They are events, which a filter can turn on.
+    env.set("STDOUT_LOGS_FILTER", "off,moxyd=info,moxyd::metrics=trace");
+    let server = env.serve();
+    upload_and_read(&env, &server);
+    let (code, output) = server.stop();
+    assert_eq!(code, 0, "{output}");
+
+    let kinds = ["monotonic_counter.", "counter.", "histogram."];
+    let mut seen = BTreeSet::new();
+    let mut sums = BTreeMap::<_, f64>::new();
+    for line in output.lines() {
+        let line: serde_json::Map<String, serde_json::Value> = serde_json::from_str(line).unwrap();
+        let own = ["level", "rs_ctx", "timestamp"];
+        let (metric, attributes): (Vec<_>, Vec<_>) = line
+            .iter()
+            .filter(|(name, _)| !own.contains(&name.as_str()))
+            .partition(|(name, _)| kinds.iter().any(|kind| name.starts_with(kind)));
+        let [(name, value)] = metric[..] else {
+            continue;
+        };
+        *sums.entry(name.clone()).or_default() += value.as_f64().unwrap();
+        let (kind, name) = name.split_once('.').unwrap();
+        let attributes = attributes.into_iter().map(|(name, _)| format!("`{name}`"));
+        let attributes: BTreeSet<_> = attributes.collect();
+        seen.insert((name.to_owned(), kind.to_owned(), attributes));
+    }
+    // What has begun has also ended.
+    for (name, sum) in sums {
+        assert!(!name.starts_with("counter.") || sum == 0.0, "{name} {sum}");
+    }
+
+    let spec = spec();
+    let rows = spec.lines().filter_map(|line| {
+        let cells: Vec<_> = line.strip_prefix("| `moxyd.")?.split(" | ").collect();
+        let attributes = cells[2].split(", ").map(str::to_owned);
+        Some((
+            format!("moxyd.{}", cells[0].trim_end_matches('`')),
+            cells[1].to_owned(),
+            attributes
+                .filter(|name| name.starts_with('`'))
+                .collect::<BTreeSet<_>>(),
+        ))
+    });
+    let rows: Vec<_> = rows.collect();
+    assert!(rows.len() > 10);
+    for (name, kind, attributes) in &rows {
+        let found: Vec<_> = seen.iter().filter(|(seen, ..)| seen == name).collect();
+        // Only with a storage that fails.
+        assert_eq!(found.is_empty(), name == "moxyd.storage.retries", "{name}");
+        for (_, seen, own) in found {
+            assert_eq!(seen, kind, "{name}");
+            // `error.type` only if there is one.
+            assert!(own.is_subset(attributes), "{name} {own:?}");
+        }
+    }
+    for (name, ..) in &seen {
+        assert!(
+            rows.iter().any(|(row, ..)| row == name),
+            "{name} is not in the spec"
+        );
+    }
 }

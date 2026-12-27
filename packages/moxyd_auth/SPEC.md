@@ -1,7 +1,5 @@
 # moxyd_auth specification
 
-Status: draft, 2026-12-26
-
 Issues and verifies tokens and signed URLs. It is used from both sides:
 
 - **backends** issue access without any request to moxyd. They use it through `moxyd_sdk` (section 6);

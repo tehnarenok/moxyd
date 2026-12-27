@@ -7,8 +7,14 @@ use std::{
 
 use moxyd_auth::{ObjectUrl, Op, UrlName};
 use moxyd_types::{MediaType, ObjectId};
+#[cfg(feature = "client")]
+use reqwest::Method;
+#[cfg(feature = "client")]
+use tracing::Instrument;
 use uuid::Uuid;
 
+#[cfg(feature = "client")]
+use crate::trace::Call;
 use crate::{
     Area,
     error::{Error, Result},
@@ -86,7 +92,15 @@ impl Object {
                 place: self.area.to_string(),
             });
         }
-        self.area.moxyd.exists(&self.object, place).await
+        let mut call = Call::start("exists", &Method::HEAD, Some(&self.area));
+        call.set_object(&self.object);
+        let exists = self.area.moxyd.exists(&self.object, place);
+        let result = exists.instrument(call.span()).await;
+        call.finish(result.as_ref().map(|exists| match exists {
+            true => "exists",
+            false => "missing",
+        }));
+        result
     }
 
     fn variants(&self) -> Result<&std::collections::BTreeMap<String, Vec<String>>> {

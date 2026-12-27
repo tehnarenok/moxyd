@@ -1,8 +1,15 @@
 mod backend;
 mod keys;
+mod operation;
 mod read;
 
-use std::{collections::HashMap, ops::RangeBounds, pin::pin, sync::Arc};
+use std::{
+    collections::HashMap,
+    ops::RangeBounds,
+    pin::pin,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use bytes::{Bytes, BytesMut};
 use futures::{
@@ -13,10 +20,11 @@ use futures::{
 use moxyd_types::{ObjectId, is_name};
 use opendal::Writer;
 use tokio::time::timeout;
+use tracing::Instrument;
 use uuid::Uuid;
 
-use self::backend::Backend;
 pub use self::read::ReadObject;
+use self::{backend::Backend, operation::Operation};
 use crate::{
     config::StorageConfig,
     constants::{CHECK_TIMEOUT, META_FILE, USED_DIR},
@@ -139,9 +147,13 @@ impl Storage {
                     false => Ok(()),
                 }
             };
-            timeout(CHECK_TIMEOUT, check)
+            let operation = Operation::start("check", name, None, None);
+            let result = timeout(CHECK_TIMEOUT, check)
+                .instrument(operation.span())
                 .await
-                .unwrap_or_else(|err| Err(unavailable(err.into())))
+                .unwrap_or_else(|err| Err(unavailable(err.into())));
+            operation.finish(&result);
+            result
         });
 
         try_join_all(checks).await?;
@@ -150,9 +162,16 @@ impl Storage {
 
     /// Whether an upload to `bucket` has used this token.
     pub async fn token_use(&self, bucket: &str, token: &TokenName) -> Result<TokenUse> {
-        let backend = &self.bucket(bucket)?.backend;
-        let file = backend.read_small(&token.path(&backend.prefix)).await?;
-        Ok(match file {
+        let Bucket {
+            backend, storage, ..
+        } = self.bucket(bucket)?;
+        let operation = Operation::start("read_token", storage, None, None);
+        let file = backend
+            .read_small(&token.path(&backend.prefix))
+            .instrument(operation.span())
+            .await;
+        operation.finish(&file);
+        Ok(match file? {
             None => TokenUse::Unused,
             Some(content) => std::str::from_utf8(&content)
                 .ok()
@@ -167,11 +186,17 @@ impl Storage {
     ///
     /// After a lost answer of S3, `false` can also mean this very call.
     pub async fn use_token(&self, object: &ObjectId, token: &TokenName) -> Result<bool> {
-        let backend = &self.bucket(&object.bucket)?.backend;
+        let Bucket {
+            backend, storage, ..
+        } = self.bucket(&object.bucket)?;
         let content = object.id.to_string().into();
-        backend
+        let operation = Operation::start("use_token", storage, Some(object), None);
+        let result = backend
             .create_new(&token.path(&backend.prefix), content)
-            .await
+            .instrument(operation.span())
+            .await;
+        operation.finish(&result);
+        result
     }
 
     /// Streams `body` into a file and returns the plaintext size.
@@ -184,6 +209,28 @@ impl Storage {
     {
         key.validate()?;
         let bucket = self.bucket(&key.object.bucket)?;
+        let operation =
+            Operation::start("write", &bucket.storage, Some(&key.object), Some(&key.part));
+        let mut busy = Duration::ZERO;
+        let result = self
+            .write_file(bucket, key, body, &mut busy)
+            .instrument(operation.span())
+            .await;
+        operation.finish_after(&result, busy);
+        result
+    }
+
+    /// Adds the time that was spent in the storage to `busy`.
+    async fn write_file<S>(
+        &self,
+        bucket: &Bucket,
+        key: &ObjectKey,
+        body: S,
+        busy: &mut Duration,
+    ) -> Result<u64>
+    where
+        S: Stream<Item = Result<Bytes, BoxError>> + Send,
+    {
         let encryptor = bucket
             .encryption
             .then(|| {
@@ -193,27 +240,21 @@ impl Storage {
             })
             .transpose()?;
 
-        let mut writer = bucket
-            .backend
-            .writer(&key.path(&bucket.backend.prefix))
-            .await?;
+        let path = key.path(&bucket.backend.prefix);
+        let mut sink = Sink::open(&bucket.backend, &path, busy).await?;
         let written = match encryptor {
-            Some(encryptor) => write_encrypted(&mut writer, encryptor, body).await,
-            None => write_plain(&mut writer, body).await,
+            Some(encryptor) => write_encrypted(&mut sink, encryptor, body).await,
+            None => write_plain(&mut sink, body).await,
         };
         let result = match written {
-            Ok(size) => writer
-                .close()
-                .await
-                .map(|_| size)
-                .map_err(|err| Error::Backend(err.into())),
+            Ok(size) => sink.close().await.map(|()| size),
             Err(err) => Err(err),
         };
 
         if result.is_err() {
             // The first error matters more. What a failed abort leaves behind
             // is never visible as an object.
-            let _ = writer.abort().await;
+            let _ = sink.writer.abort().await;
         }
         result
     }
@@ -226,26 +267,28 @@ impl Storage {
         key.validate()?;
         let bucket = self.bucket(&key.object.bucket)?;
 
-        read::read(bucket, &self.inner.keys, key, read::Requested::new(range)).await
+        let operation =
+            Operation::start("read", &bucket.storage, Some(&key.object), Some(&key.part));
+        let result = read::read(bucket, &self.inner.keys, key, read::Requested::new(range))
+            .instrument(operation.span())
+            .await;
+        operation.finish(&result);
+        result
     }
 
     /// Deletes the whole upload with all its parts. `_meta` goes last, so an
     /// interrupted deletion can be repeated. A missing object is not an error.
     pub async fn delete(&self, object: &ObjectId) -> Result<()> {
         object.validate().map_err(Error::invalid_object)?;
-        let backend = &self.bucket(&object.bucket)?.backend;
-        let dir = object_dir(object, &backend.prefix);
-        let meta = join([dir.as_str(), META_FILE]);
-
-        let mut files = backend.list_files(&dir).await?;
-        files.retain(|path| *path != meta);
-        backend.delete_files(files).await?;
-        backend.delete_files(vec![meta]).await?;
-
-        backend.remove_empty_dir(&dir).await?;
-        backend
-            .remove_empty_dir(&uuid_dir(object, &backend.prefix))
-            .await
+        let Bucket {
+            backend, storage, ..
+        } = self.bucket(&object.bucket)?;
+        let operation = Operation::start("delete", storage, Some(object), None);
+        let result = delete_files(backend, object)
+            .instrument(operation.span())
+            .await;
+        operation.finish(&result);
+        result
     }
 
     /// Every object of a bucket, or of one tenant in it. Not only of tenants that
@@ -301,36 +344,78 @@ impl std::fmt::Debug for Storage {
     }
 }
 
-async fn send(writer: &mut Writer, bytes: Bytes) -> Result<()> {
-    writer
-        .write(bytes)
+/// See [`Storage::delete`].
+async fn delete_files(backend: &Backend, object: &ObjectId) -> Result<()> {
+    let dir = object_dir(object, &backend.prefix);
+    let meta = join([dir.as_str(), META_FILE]);
+
+    let mut files = backend.list_files(&dir).await?;
+    files.retain(|path| *path != meta);
+    backend.delete_files(files).await?;
+    backend.delete_files(vec![meta]).await?;
+
+    backend.remove_empty_dir(&dir).await?;
+    backend
+        .remove_empty_dir(&uuid_dir(object, &backend.prefix))
         .await
-        .map_err(|err| Error::Backend(err.into()))
+}
+
+/// Writes a file, and measures how long the storage takes. The rest of the time
+/// belongs to whoever sends the body.
+struct Sink<'a> {
+    writer: Writer,
+    busy: &'a mut Duration,
+}
+
+impl<'a> Sink<'a> {
+    async fn open(backend: &Backend, path: &str, busy: &'a mut Duration) -> Result<Self> {
+        let begin = Instant::now();
+        let writer = backend.writer(path).await;
+        *busy += begin.elapsed();
+        Ok(Self {
+            writer: writer?,
+            busy,
+        })
+    }
+
+    async fn write(&mut self, bytes: Bytes) -> Result<()> {
+        let begin = Instant::now();
+        let written = self.writer.write(bytes).await;
+        *self.busy += begin.elapsed();
+        written.map_err(|err| Error::Backend(err.into()))
+    }
+
+    async fn close(&mut self) -> Result<()> {
+        let begin = Instant::now();
+        let closed = self.writer.close().await;
+        *self.busy += begin.elapsed();
+        closed.map(drop).map_err(|err| Error::Backend(err.into()))
+    }
 }
 
 async fn write_encrypted(
-    writer: &mut Writer,
+    sink: &mut Sink<'_>,
     mut encryptor: Encryptor,
     body: impl Stream<Item = Result<Bytes, BoxError>> + Send,
 ) -> Result<u64> {
     let mut body = pin!(body);
     let mut size = 0;
 
-    send(writer, encryptor.header()).await?;
+    sink.write(encryptor.header()).await?;
     while let Some(data) = body.next().await {
         let mut data = data.map_err(Error::Body)?;
         size += data.len() as u64;
         while let Some(chunk) = encryptor.push(&mut data) {
-            send(writer, chunk).await?;
+            sink.write(chunk).await?;
         }
     }
-    send(writer, encryptor.finish()).await?;
+    sink.write(encryptor.finish()).await?;
 
     Ok(size)
 }
 
 async fn write_plain(
-    writer: &mut Writer,
+    sink: &mut Sink<'_>,
     body: impl Stream<Item = Result<Bytes, BoxError>> + Send,
 ) -> Result<u64> {
     let mut body = pin!(body);
@@ -351,12 +436,12 @@ async fn write_plain(
             if start == MAGIC[..] {
                 return Err(Error::ReservedContent);
             }
-            send(writer, start.freeze()).await?;
+            sink.write(start.freeze()).await?;
         }
-        send(writer, data).await?;
+        sink.write(data).await?;
     }
     if let Some(start) = head {
-        send(writer, start.freeze()).await?;
+        sink.write(start.freeze()).await?;
     }
 
     Ok(size)

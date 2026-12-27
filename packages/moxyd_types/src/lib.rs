@@ -3,6 +3,7 @@
 //! Only what at least two crates need, and no logic beyond validation. Other
 //! crates re-export these types, so their callers do not need this one.
 
+pub mod metrics;
 mod names;
 mod object;
 #[cfg(feature = "pattern")]

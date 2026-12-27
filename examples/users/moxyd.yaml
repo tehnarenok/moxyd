@@ -1,0 +1,42 @@
+# An app with accounts. Each user has private documents and a public avatar.
+server:
+  listen: 127.0.0.1:8080
+  public_url: { base: "http://localhost:8080" }   # later https://media.example.com
+  cors: { origins: ["http://localhost:3000"] }    # the site whose pages upload
+
+storages:
+  main: { type: fs, path: ./data }
+
+encryption:
+  active_key: 1
+  keys: [{ id: 1, key: "${MOXYD_KEY_1}" }]
+
+issuers:
+  backend:
+    keys: [{ id: backend-1, secret: "${BACKEND_SECRET}" }]
+    allow:
+      - { bucket: app, tenants: [documents, reports], ops: [read, read_url, write] }
+      - { bucket: app, tenants: [avatars], ops: [write] }
+
+buckets:
+  app:
+    storage: main
+    encryption: true
+    require_tenant: true         # everything belongs to one of the tenants below
+    files: { enabled: true, max_size: 50MiB, allow: [pdf, docx, xlsx, zip] }
+    images:
+      enabled: true
+      max_size: 10MiB
+      variants:
+        small: { width: 128, height: 128, fit: cover, mode: sync, formats: { png: [webp, png], "*": [webp, jpeg] } }
+        large: { width: 1600, height: 1600, fit: inside, mode: lazy, formats: { png: [webp, png], "*": [webp, jpeg] } }
+    tenants:
+      documents:
+        parameter: { name: user_id, pattern: "[0-9]{1,20}" }
+        images: { serve_orig: true }
+      reports:                   # made by the backend, only for a while
+        parameter: { name: user_id, pattern: "[0-9]{1,20}" }
+        ttl: 7d
+      avatars:
+        parameter: { name: user_id, pattern: "[0-9]{1,20}" }
+        access: public

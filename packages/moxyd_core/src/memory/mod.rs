@@ -17,18 +17,21 @@ const SEGMENT: usize = 256 * 1024;
 /// could wait for each other forever.
 #[derive(Clone, Debug)]
 pub struct Memory {
+    /// The setting, for errors and for the log.
+    pub name: &'static str,
     semaphore: Arc<Semaphore>,
     units: u32,
 }
 
 impl Memory {
-    /// `name` is the setting, for errors.
-    pub fn new(name: &str, bytes: u64) -> Result<Self> {
+    /// `name` is the setting, such as `limits.upload_memory`.
+    pub fn new(name: &'static str, bytes: u64) -> Result<Self> {
         let units = u32::try_from(bytes / UNIT)
             .ok()
             .filter(|&units| units as usize <= Semaphore::MAX_PERMITS)
             .ok_or_else(|| Error::InvalidConfig(format!("`{name}` is too large")))?;
         Ok(Self {
+            name,
             semaphore: Arc::new(Semaphore::new(units as usize)),
             units,
         })
@@ -63,7 +66,7 @@ impl Memory {
         loop {
             let units = self.semaphore.available_permits().min(SEGMENT / unit);
             if units * unit < needed.min(SEGMENT) {
-                return Err(Error::Busy);
+                return Err(Error::busy(self.name));
             }
             // Fails if somebody else was faster. Then there is less to take.
             if let Ok(permit) = self.take((units * unit) as u64) {
@@ -75,7 +78,11 @@ impl Memory {
     /// Takes all of `size` at once if it is known.
     pub fn buffer(&self, size: Option<u64>) -> Result<Buffer> {
         let size = size.unwrap_or(0);
-        self.buffer_with(self.take(size)?, size)
+        let permit = self.take(size).map_err(|err| match err {
+            Error::Busy => Error::busy(self.name),
+            err => err,
+        })?;
+        self.buffer_with(permit, size)
     }
 
     /// Waits until there is enough for all of `size`, first come, first served.

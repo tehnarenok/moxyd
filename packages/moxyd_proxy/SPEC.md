@@ -1,7 +1,5 @@
 # moxyd_proxy specification
 
-Status: draft, 2026-12-26
-
 HTTP for `moxyd_core`. It translates a request into a call of `Core`, and the result into a response. **It makes no decisions about access or content.**
 
 | In scope | Out of scope |
@@ -176,7 +174,7 @@ Written by hand instead of with `tower-http`, whose layer has one configuration 
 { "error": "type_not_allowed", "message": "this type of file is not allowed" }
 ```
 
-- `error` is stable, `message` is for people. Both are texts of this table, never the text of an inner error. The reason of a 401 is only for the operator.
+- `error` is stable, `message` is for people. `error` is also in the extensions of the response, as `ErrorCode`, for logs and metrics. Both are texts of this table, never the text of an inner error. The reason of a 401 is only for the operator.
 - Always `Cache-Control: no-store`.
 - The `match` has no `_` arm, so a new error of `moxyd_core` does not compile without a status.
 
@@ -240,4 +238,3 @@ With a real `Core` on a temporary folder. Most call the router directly, section
 
 - `POST` and `DELETE …/_session`, root spec, section 6.
 - `DELETE` of objects, v2.
-- Spans and metrics, together with all other crates. The log line of each request is written by `moxyd_cli`.

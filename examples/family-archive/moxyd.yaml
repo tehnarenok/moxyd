@@ -1,0 +1,40 @@
+# Photos and documents of one family. Everything is private and encrypted.
+server:
+  listen: 127.0.0.1:8080
+  public_url: { base: "http://localhost:8080" }   # later https://media.example.com
+
+storages:
+  main: { type: fs, path: ./data }
+  # Or S3, for example Cloudflare R2:
+  # main:
+  #   type: s3
+  #   endpoint: https://<account id>.r2.cloudflarestorage.com
+  #   region: auto
+  #   bucket: family
+  #   access_key: ${S3_ACCESS_KEY}
+  #   secret_key: ${S3_SECRET_KEY}
+
+encryption:
+  active_key: 1
+  keys: [{ id: 1, key: "${MOXYD_KEY_1}" }]
+
+# Who may give access: your backend, or you with `moxyd token`.
+issuers:
+  app:
+    keys: [{ id: app-1, secret: "${APP_SECRET}" }]
+    allow: [{ bucket: family, no_tenant: true, ops: [read, read_url, write, write_many] }]
+
+buckets:
+  family:
+    storage: main
+    encryption: true
+    files: { enabled: true, max_size: 2GiB }
+    images:
+      enabled: true
+      max_size: 50MiB
+      serve_orig: true           # originals can be downloaded
+      variants:
+        # Made at the upload, so a page with many photos opens fast.
+        preview: { width: 512, height: 512, fit: inside, mode: default_sync, formats: { "*": [jpeg] } }
+        # Made when somebody opens the photo for the first time.
+        screen: { width: 2048, height: 2048, fit: inside, mode: lazy, formats: { "*": [webp, jpeg] } }

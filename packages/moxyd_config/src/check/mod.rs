@@ -200,7 +200,7 @@ fn variant(name: &str, variant: &raw::Variant, path: &str, problems: &mut Proble
 
     for (source, formats) in &variant.formats {
         let source = match source {
-            raw::Source::Format(source) => format_name(*source),
+            raw::Source::Format(source) => source.name().to_owned(),
             raw::Source::Others => "*".into(),
         };
         let path = join(path, &join("formats", &source));
@@ -214,7 +214,7 @@ fn variant(name: &str, variant: &raw::Variant, path: &str, problems: &mut Proble
     let missing: Vec<_> = SourceFormat::ALL
         .into_iter()
         .filter(|source| resolve::formats(variant, *source).is_none())
-        .map(|source| format!("`{}`", format_name(source)))
+        .map(|source| format!("`{}`", source.name()))
         .collect();
     if !missing.is_empty() {
         problems.add(
@@ -356,9 +356,4 @@ fn has_repeated<T: PartialEq>(items: &[T]) -> bool {
         .iter()
         .enumerate()
         .any(|(i, item)| items[..i].contains(item))
-}
-
-/// As in the config.
-fn format_name(format: SourceFormat) -> String {
-    format!("{format:?}").to_lowercase()
 }

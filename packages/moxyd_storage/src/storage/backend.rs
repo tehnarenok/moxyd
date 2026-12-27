@@ -6,9 +6,10 @@ use std::{
 
 use bytes::Bytes;
 use futures::{Stream, StreamExt, TryStreamExt, future::ready, stream};
+use moxyd_types::{metric, metrics::millis};
 use opendal::{
     EntryMode, ErrorKind, Metadata, Operator, Writer,
-    layers::{RetryLayer, TimeoutLayer},
+    layers::{RetryEvent, RetryInterceptor, RetryLayer, TimeoutLayer},
     services::{Fs, S3},
 };
 
@@ -54,7 +55,11 @@ impl Backend {
             }
         };
         let (operator, exclusive) = operators.map_err(|err| fail(&err))?;
-        let retry = || RetryLayer::new().with_jitter();
+        let retry = || {
+            RetryLayer::new()
+                .with_jitter()
+                .with_notify(Retries(name.into()))
+        };
 
         Ok(Self {
             dirs: matches!(config, BackendConfig::Fs(_)).then(|| operator.clone()),
@@ -286,6 +291,29 @@ fn fs(root: &str) -> opendal::Result<(Operator, Operator)> {
         Operator::new(atomic)?,
         Operator::new(Fs::default().root(root))?,
     ))
+}
+
+/// Tells about every repeated request. Holds the name of the storage.
+struct Retries(String);
+
+impl RetryInterceptor for Retries {
+    fn intercept(&self, event: RetryEvent<'_>) {
+        let storage = self.0.as_str();
+        let operation = event.op.into_static();
+        tracing::warn!(
+            storage,
+            operation,
+            attempt = event.attempt,
+            retry_after_ms = millis(event.retry_after),
+            error = event.err as &dyn std::error::Error,
+            "the storage failed, trying again"
+        );
+        metric!(
+            monotonic_counter.moxyd.storage.retries = 1_u64,
+            storage,
+            operation,
+        );
+    }
 }
 
 fn normalize_prefix(prefix: &str) -> Option<String> {

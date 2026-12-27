@@ -154,7 +154,7 @@ pub fn uploaded(urls: &Urls, uploaded: &Uploaded) -> Result<Response, Refusal> {
         let url = urls.build(object, name);
         url.map(|url| url.as_str().to_owned()).map_err(|err| {
             let error = &err as &dyn std::error::Error;
-            tracing::error!(?object, error, "stored, but it has no URL");
+            tracing::error!(%object, error, "stored, but it has no URL");
             Refusal::INTERNAL
         })
     };
@@ -196,7 +196,7 @@ pub fn uploaded(urls: &Urls, uploaded: &Uploaded) -> Result<Response, Refusal> {
     };
     let json = serde_json::to_vec(&json).map_err(|err| {
         let error = &err as &dyn std::error::Error;
-        tracing::error!(?object, error, "stored, but there is no JSON");
+        tracing::error!(%object, error, "stored, but there is no JSON");
         Refusal::INTERNAL
     })?;
 

@@ -49,7 +49,9 @@ fn upload_read_and_stop() {
         assert_eq!(line["http.response.status_code"], status);
         assert!(line["duration_ms"].is_u64(), "{line}");
     }
-    let ready = &lines[0];
+    // Only at the first start.
+    assert_eq!(lines[0]["message"], "a new encryption key for this storage");
+    let ready = &lines[1];
     assert_eq!(ready["message"], "moxyd is ready");
     assert_eq!(ready["buckets"], 2);
     assert_eq!(ready["version"], env!("CARGO_PKG_VERSION"));
@@ -145,6 +147,10 @@ fn storage_not_reachable() {
     assert_eq!(code, 1, "{output}");
     assert!(output.contains(r#"error: the storage failed: storage "main" is not available"#));
     assert!(output.contains(r#""level":"DEBUG""#), "{output}");
+    let retry = "the storage failed, trying again";
+    let line = output.lines().find(|line| line.contains(retry)).unwrap();
+    assert!(line.contains(r#""storage":"main""#), "{line}");
+    assert!(output.contains("moxyd.storage.retries"), "{output}");
     for secret in S3_KEYS {
         assert!(!output.contains(secret), "{secret} in:\n{output}");
     }
@@ -185,6 +191,56 @@ fn ping() {
     assert!(begin.elapsed() < 5 * SECOND);
 }
 
+/// What cannot be seen in the line of the request alone.
+#[test]
+fn logs_of_uploads() {
+    let limits = "limits: { file_uploads: 1 }\nbuckets:\n";
+    let env = Env::with(&CONFIG.replacen("buckets:\n", limits, 1));
+    let server = env.serve();
+    let line = |text: &str| -> serde_json::Value {
+        serde_json::from_str(&server.process.wait_for(text)).unwrap()
+    };
+
+    let url = env.token(&["write", "family", "files", "--url"]);
+    let uploaded = server.upload(&url, PDF);
+    let stored = line("stored an upload");
+    let object = format!("family/files/{}", uploaded["id"].as_str().unwrap());
+    assert_eq!(stored["object"], *object);
+    assert_eq!(stored["size"], PDF.len());
+
+    // There is no place for a second one.
+    let first = begin_upload(&env, &server);
+    let url = env.token(&["write", "family", "files", "--url"]);
+    assert_eq!(server.request("POST", &url, "", PDF).status, 503);
+    assert_eq!(line("too busy")["limit"], "limits.file_uploads");
+    assert_eq!(line(r#""error.type":"busy""#)["level"], "INFO");
+
+    drop(first);
+    assert_eq!(line("the upload was interrupted")["level"], "INFO");
+}
+
+/// Otherwise the log would not have it at all.
+#[test]
+fn request_without_a_response() {
+    let env = Env::new();
+    let server = env.serve();
+    let url = env.token(&["write", "family", "images", "--url"]);
+    // Large enough to take a while.
+    let photo = include_bytes!("../../../moxyd_image/testdata/smooth.jpg");
+    let uploaded = server.upload(&url, photo);
+    let url = env.token(&["url", uploaded["url_template"].as_str().unwrap()]);
+    let url = url.replace("{variant}", "preview");
+
+    let mut client = server.connect();
+    let head = head("GET", &url, "", 0);
+    client.write_all(head.as_bytes()).unwrap();
+    sleep(SECOND / 50);
+    drop(client);
+    let line = server.process.wait_for("request without a response");
+    assert!(line.contains(r#""error.type":"disconnected""#), "{line}");
+    assert!(line.contains("/preview"), "{line}");
+}
+
 /// Everything secret of a test, in everything that `serve` writes.
 #[test]
 fn no_secrets_in_logs() {
@@ -221,8 +277,10 @@ fn no_secrets_in_logs() {
 
     let (code, output) = server.stop();
     assert_eq!(code, 0);
-    // The dependencies have nothing at `trace` for this.
-    assert!(output.contains(r#""level":"DEBUG""#), "{output}");
+    for level in ["DEBUG", "TRACE"] {
+        let level = format!(r#""level":"{level}""#);
+        assert!(output.contains(&level), "{output}");
+    }
     for secret in secrets {
         assert!(!output.contains(&secret), "{secret} in:\n{output}");
     }

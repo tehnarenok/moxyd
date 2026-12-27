@@ -32,12 +32,16 @@ mod object;
 #[cfg(feature = "client")]
 mod request;
 #[cfg(feature = "client")]
+mod trace;
+#[cfg(feature = "client")]
 mod upload;
 
 use std::{collections::HashMap, fmt, sync::Arc, time::Duration};
 
 use moxyd_auth::{Signer, Urls};
 use moxyd_types::Parameter;
+#[cfg(feature = "client")]
+use tracing::Instrument;
 
 pub use area::{Area, Bucket, ReadArea};
 pub use config::Config;
@@ -168,7 +172,10 @@ impl Moxyd {
     /// up. Without it, this only tells whether moxyd answers.
     #[cfg(feature = "client")]
     pub async fn check_connection(&self) -> Result<()> {
-        self.inner.check_connection().await
+        let call = trace::Call::start("check_connection", &reqwest::Method::HEAD, None);
+        let result = self.inner.check_connection().instrument(call.span()).await;
+        call.finish(result.as_ref().map(|()| "ok"));
+        result
     }
 }
 
@@ -213,3 +220,8 @@ impl fmt::Debug for Moxyd {
             .finish_non_exhaustive()
     }
 }
+
+/// The code in the README.
+#[cfg(all(doctest, feature = "client"))]
+#[doc = include_str!("../README.md")]
+struct Readme;

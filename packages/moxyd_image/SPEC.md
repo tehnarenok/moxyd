@@ -1,7 +1,5 @@
 # moxyd_image specification
 
-Status: draft, 2026-12-25
-
 Turns one image into one or more new images. It reads the source from a stream and returns the results as streams.
 
 The entry point is `ImageProcessor`. It is created once at startup and owns the queue and the limits. Callers only hand it an image and a list of outputs; waiting for memory and CPU happens inside.

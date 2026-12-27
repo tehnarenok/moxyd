@@ -1,7 +1,5 @@
 # moxyd_cli specification
 
-Status: draft, 2026-12-27
-
 The only binary, `moxyd`. It connects the other crates with the outside: arguments, environment, files, signals, output and telemetry.
 
 | In scope | Out of scope |
@@ -9,7 +7,7 @@ The only binary, `moxyd`. It connects the other crates with the outside: argumen
 | Command line, exit codes, output | What the config means: `moxyd_config` |
 | Reading the config file and the environment | Access, storage, images: `moxyd_core` |
 | Signals, order of start and stop | HTTP, waiting for running requests: `moxyd_proxy` |
-| Logs and traces: setup and export | Creating them: every crate, with `tracing` only |
+| Logs, spans and metrics: setup and export, and those of requests | All others: every crate, with `tracing` only |
 | Tokens and keys by hand | How they are built: `moxyd_auth` |
 
 **Principles**
@@ -241,9 +239,13 @@ These are not in the config file, because they are the same for every program th
 
 Only `serve` uses it. The other commands write warnings and errors of the other crates as text to stderr, with `tracing-subscriber` alone. With colors only in a terminal, and not if `NO_COLOR` is set.
 
-**Metrics** are not in `tracing-utils` yet. The way for them is a new optional feature there, `otel_metrics`, with `tracing_opentelemetry::MetricsLayer`: fields such as `monotonic_counter.moxyd_uploads = 1` then become metrics, and other projects do not notice it. It cannot be added from outside, because `init` installs the subscriber itself. This belongs to the separate task for spans and metrics in all crates.
+**Metrics are recorded, but not exported yet.** They are events of `tracing` (section 6), which nobody turns into metrics today. That needs a new optional feature of `tracing-utils`, `otel_metrics`, with `tracing_opentelemetry::MetricsLayer` and an OTLP exporter. It cannot be added from outside, because `init` installs the subscriber itself. In moxyd, only the version of `tracing-utils` changes then. This was tried with the layer and the events of moxyd.
 
-## 6. Requests
+## 6. Logs, spans and metrics
+
+Every crate creates its own, with `tracing` only. Where they go is decided in section 5. **Never in any of them:** tokens, signatures, keys and the query of a URL.
+
+### Requests
 
 A layer around the router of `moxyd_proxy`. It creates a span for every request and one log line at `info` when the response starts:
 
@@ -252,16 +254,113 @@ A layer around the router of `moxyd_proxy`. It creates a span for every request 
 | `http.request.method` | `GET` |
 | `url.path` | `/moxyd/my-bucket/users/123/images/01a2…/small` |
 | `http.response.status_code` | `200` |
+| `error.type` | `too_large`, the same as `error` in the JSON. Only for errors |
 | `duration_ms` | `12` |
 
 - **Never the query,** because it can contain a token or a signature, and never the headers `Cookie`, `Authorization` and `Referer`.
 - The path contains values of tenants, for example user ids. Who must not log them turns the lines off with `RUST_LOG=warn`.
+- If the client goes away while it waits, the line is "request without a response", with the `error.type` `disconnected`. An upload that breaks off is a 400 instead, although nobody gets it.
 - `/ping` is not logged and has no span.
 - `traceparent` of the request continues the trace of the reverse proxy.
-- Later two metrics: number and duration of requests, by method and status. Not by path, bucket or tenant, because every value would be a new time series.
 - Written by hand: the ready layer of `axum-tracing-opentelemetry` also records the query, and so tokens.
 
-Spans and metrics inside of the other crates (storage, queue of images, generation) are a separate task. Nothing has to change here for it.
+### Logs
+
+| Level | For | Examples |
+|---|---|---|
+| `error` | Something is broken, somebody has to look | The storage failed, a damaged file, a panic |
+| `warn` | It goes on, but not as it should | "too busy" with `limit`, the setting that could be raised, such as `limits.file_uploads`. A storage that is asked again after an error. Work that was cut off by the shutdown |
+| `info` | What happens. One line per request and per upload | "stored an upload" with the new id, which is not in the path of the request. An interrupted upload. Start, stop, a new encryption key |
+| `debug` | Every step, and why something was refused | Each access to the storage, decoding and encoding, the reason of a 401 or of "too large" |
+| `trace` | Metrics, see below | |
+
+- An object is written like in its URL: `object=my-bucket/users/123/images/01a2…`, so one search finds all lines about it.
+- An error is logged once, where it happens. Whoever passes it on does not log it again.
+
+### Spans
+
+An upload, then the first requests for a variant that is made at the upload, and for one that is not. The accesses to the storage are named by what they read or write:
+
+```text spans
+storage check
+POST
+  upload
+    storage read_token
+    receive body
+    process image
+      wait for memory
+      wait for a thread
+      decode
+      transform
+      encode
+    storage write: original
+    storage write: variant
+    storage use_token
+    storage write: metadata
+GET
+  storage read: variant
+GET
+  storage read: variant
+  make variant
+    storage read: metadata
+    storage read: variant
+    wait for a turn
+    wait for a place
+    wait for memory of the original
+    storage read: original
+    process image
+      wait for memory
+      wait for a thread
+      decode
+      transform
+      encode
+    storage write: variant
+  wait for variant
+```
+
+- **Every place where something waits has a span of its own.** They show which limit is too low:
+
+| Span | Waits for | Setting |
+|---|---|---|
+| `wait for a turn` | Another variant to be finished | `image_processing.max_jobs` |
+| `wait for a place` | The queue, together with uploads | `image_processing.max_queue` |
+| `wait for memory of the original` | | `limits.source_memory` |
+| `wait for memory` | Memory for the decoded picture | `image_processing.max_memory` |
+| `wait for a thread` | | `image_processing.max_jobs` |
+
+- `make variant` belongs to the first request that needs the variant, or to the upload if there was too much to do. It goes on if the client goes away. **All requests that wait for it have a link to it** in `wait for variant`, because they can be in other traces.
+- `upload` also goes on without the client, after the last byte.
+- `storage read` ends with the first bytes. The rest is read while it is sent, as fast as the client is. `storage write` of a file lasts as long as the client sends.
+- All are at `info`, so they are exported by default.
+
+### Metrics
+
+| Name | Kind | Attributes | |
+|---|---|---|---|
+| `moxyd.request.duration_ms` | histogram | `http.request.method`, `http.response.status_code`, `error.type` | Until the response starts |
+| `moxyd.request.active` | counter | – | Now |
+| `moxyd.upload.count` | monotonic_counter | `bucket`, `media`, `result` | `stored`, `repeated`, `refused`, `interrupted`, `busy`, `failed` |
+| `moxyd.upload.bytes` | monotonic_counter | `bucket`, `media` | Stored originals |
+| `moxyd.upload.active` | counter | – | Now |
+| `moxyd.variant.reads` | monotonic_counter | `bucket`, `variant`, `source` | `storage`, or `made` if somebody had to wait for it |
+| `moxyd.variant.duration_ms` | histogram | `bucket`, `variant`, `result` | Making one after the upload, with all waiting. `made`, `busy`, `failed` and others |
+| `moxyd.variant.wait_ms` | histogram | – | For a turn |
+| `moxyd.variant.waiting` | counter | – | Now without a turn. The limit is `limits.max_waiting_variants` |
+| `moxyd.image.jobs` | monotonic_counter | `result` | `ok`, `refused`, `busy`, `failed` |
+| `moxyd.image.queued` | counter | – | Images in the queue or in work now. The limit is `image_processing.max_queue` |
+| `moxyd.image.running` | counter | – | Threads in use now. The limit is `image_processing.max_jobs` |
+| `moxyd.image.wait_ms` | histogram | – | For memory and a thread |
+| `moxyd.image.decode_ms` | histogram | `format` | Of the uploaded image |
+| `moxyd.image.transform_ms` | histogram | – | Resizing and others |
+| `moxyd.image.encode_ms` | histogram | `format` | Of the result |
+| `moxyd.storage.duration_ms` | histogram | `storage`, `operation`, `result` | Only the time in the storage, without waiting for the client |
+| `moxyd.storage.retries` | monotonic_counter | `storage`, `operation` | |
+
+- **A metric is an event of `tracing`** with the target `moxyd::metrics` and the level `trace`, for example `histogram.moxyd.image.decode_ms = 12.5, format = "jpeg"`. `moxyd_types` has a macro for it, `metric!`. So no crate needs OpenTelemetry, and as long as nobody listens, one costs about a nanosecond.
+- They can be seen without any export: `STDOUT_LOGS_FILTER=moxyd::metrics=trace`. This also turns them on with `RUST_LOG=trace`.
+- `monotonic_counter` only grows. `counter` goes up and down, and is 0 if nothing happens.
+- **Milliseconds,** because the default buckets of OpenTelemetry fit them, and an event cannot set others.
+- **Only attributes with few values,** which come from the config or from the code. Never a tenant, a path, an id, or something that a client chooses: every value would be a new time series. An unknown method is `_OTHER`.
 
 ## 7. Changes in other crates
 
@@ -270,8 +369,9 @@ Spans and metrics inside of the other crates (storage, queue of images, generati
 | `moxyd_storage` | `Storage::objects`, a stream of all objects of a bucket | `export`, later `gc`, `list` and `verify` |
 | `moxyd_core` | `Core::objects` and `Core::original`: reading the original and `_meta` without `Credentials`, with the check of SHA-256 | `export`. Only `moxyd_cli` calls it |
 | `moxyd_core` | `Images::has_variant` | `token url` |
-| `moxyd_proxy` | `PING`, the path `/ping` as a public constant | `ping` and the layer of section 6 |
+| `moxyd_proxy` | `PING`, the path `/ping` as a public constant. `ErrorCode` in the extensions of a response | `ping` and the layer of section 6 |
 | `tracing-utils` | Later the feature `otel_metrics` | Section 5 |
+| All | Logs, spans and metrics | Section 6 |
 
 ## 8. Structure
 
@@ -301,6 +401,9 @@ Most run the real binary with a filesystem storage in a temporary folder.
 - **`export`:** files are identical to the uploaded ones, with and without encryption. Interrupted and repeated. A damaged object, an unreadable folder or a path that is taken is reported, the others are exported. The test of the unreadable folder is skipped for root, so CI should run as an ordinary user. Modes of files and folders.
 - **Secrets:** a search for all secrets, tokens and signatures of the test in the whole output of `serve` at `RUST_LOG=trace`.
 - **Wrong encryption key:** `serve` and `config check --connect` exit with 1.
+- **Examples:** every config in `/examples` starts, and an upload can be read. `users/moxyd-sdk.json` is what `config sdk` prints.
+- **Restart:** everything that was given out before still works after it, also after SIGKILL: objects, URLs, cookies, used and unused write tokens. The start changes no file.
+- **Spans and metrics:** the tree and the table of section 6 are read from this file and compared with those of a real upload.
 - **Telemetry:** a small gRPC server as collector gets logs and traces, also those of the last second, and a request with `traceparent` continues its trace. With a collector that is missing or never answers, requests still work, and the exit takes at most `TELEMETRY_TIMEOUT` longer.
 
 ## 10. Later

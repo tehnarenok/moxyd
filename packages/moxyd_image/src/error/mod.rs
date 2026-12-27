@@ -30,6 +30,15 @@ impl Error {
         Self::InvalidConfig(reason.into())
     }
 
+    /// For metrics.
+    pub(crate) fn outcome(&self) -> &'static str {
+        match self {
+            Self::Busy => "busy",
+            Self::UnsupportedFormat | Self::TooLarge(_) | Self::InvalidImage(_) => "refused",
+            Self::InvalidConfig(_) | Self::Input(_) | Self::Encode(_) => "failed",
+        }
+    }
+
     pub(crate) fn invalid(reason: impl Into<BoxError>) -> Self {
         Self::InvalidImage(reason.into())
     }

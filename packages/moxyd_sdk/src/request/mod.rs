@@ -11,6 +11,7 @@ use crate::{
     Endpoint, Inner,
     config::Place,
     error::{Error, Result},
+    trace,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -40,12 +41,15 @@ impl Client {
 
     pub fn upload(&self, path: &UploadPath, token: &str) -> Result<RequestBuilder> {
         let url = self.endpoint.urls.build_upload(path)?;
-        Ok(self.http.post(format!("{url}?token={token}")))
+        let request = self.http.post(format!("{url}?token={token}"));
+        Ok(trace::continued(request))
     }
 
     async fn status(&self, method: Method, url: String) -> Result<StatusCode> {
         let request = self.http.request(method, url).timeout(TIMEOUT);
-        Ok(request.send().await.map_err(failed)?.status())
+        let response = trace::continued(request).send().await.map_err(failed)?;
+        trace::answered(response.status());
+        Ok(response.status())
     }
 }
 

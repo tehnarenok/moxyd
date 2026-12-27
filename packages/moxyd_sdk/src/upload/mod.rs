@@ -9,8 +9,9 @@ use bytes::Bytes;
 use futures_util::{Stream, StreamExt, stream};
 use moxyd_auth::Op;
 use moxyd_types::MediaType;
-use reqwest::{RequestBuilder, header::CONTENT_LENGTH};
+use reqwest::{Method, RequestBuilder, header::CONTENT_LENGTH};
 use tokio::time::{Instant, sleep, timeout_at};
+use tracing::{Instrument, debug, warn};
 
 pub use answer::{Uploaded, UploadedImage};
 
@@ -18,6 +19,7 @@ use crate::{
     Area,
     error::{BoxError, Error, Result},
     request::failed,
+    trace::{self, Call},
 };
 use body::Progress;
 
@@ -80,8 +82,22 @@ impl Upload {
         S: Stream<Item = Result<Bytes, E>> + Send,
         E: Into<BoxError>,
     {
-        let request = self.request(&self.token()?)?;
         let body = body.map(|part| part.map_err(Into::into));
+        called(&self.area, self.send_stream(body)).await
+    }
+
+    /// Repeats once if the connection breaks. It cannot be stored twice, because
+    /// the token works only once.
+    pub async fn send_bytes(self, body: Bytes) -> Result<Uploaded> {
+        let area = self.area.clone();
+        called(&area, self.send_repeatedly(body)).await
+    }
+
+    async fn send_stream(
+        &self,
+        body: impl Stream<Item = Result<Bytes, BoxError>> + Send,
+    ) -> Result<Uploaded> {
+        let request = self.request(&self.token()?)?;
         self.attempt(request, body)
             .await
             .map_err(|failure| match failure {
@@ -89,9 +105,7 @@ impl Upload {
             })
     }
 
-    /// Repeats once if the connection breaks. It cannot be stored twice, because
-    /// the token works only once.
-    pub async fn send_bytes(mut self, body: Bytes) -> Result<Uploaded> {
+    async fn send_repeatedly(mut self, body: Bytes) -> Result<Uploaded> {
         let size = body.len() as u64;
         if self.size.is_some_and(|expected| expected != size) {
             return Err(body::WRONG_SIZE);
@@ -107,7 +121,10 @@ impl Upload {
         match attempt().await {
             Ok(uploaded) => return Ok(uploaded),
             Err(Failure::Other(err)) => return Err(err),
-            Err(Failure::Broken(_)) => {}
+            Err(Failure::Broken(err)) => {
+                let error = &err as &dyn std::error::Error;
+                warn!(error, "the connection broke, sending the upload again");
+            }
         }
         let mut attempts = 1;
         loop {
@@ -115,6 +132,7 @@ impl Upload {
                 Ok(uploaded) => return Ok(uploaded),
                 Err(Failure::Other(Error::Busy)) if attempts < BUSY_ATTEMPTS => {
                     attempts += 1;
+                    debug!("moxyd is busy, maybe still with the first attempt");
                     sleep(BUSY_DELAY).await;
                 }
                 Err(Failure::Broken(err) | Failure::Other(err)) => return Err(err),
@@ -167,6 +185,7 @@ impl Upload {
                 () = progress.stopped(IDLE_TIMEOUT) => return Err(no_progress()),
             }
         };
+        trace::answered(response.status());
         // Everything that is still in the stream is not wanted. But it is dropped
         // only after the answer, because this closes the connection.
         let answer = answer::read(&self.area, self.media, response);
@@ -175,6 +194,17 @@ impl Upload {
             Err(_) => Err(no_progress()),
         }
     }
+}
+
+/// With a span and a line in the log.
+async fn called(area: &Area, work: impl Future<Output = Result<Uploaded>>) -> Result<Uploaded> {
+    let mut call = Call::start("upload", &Method::POST, Some(area));
+    let result = work.instrument(call.span()).await;
+    if let Ok(uploaded) = &result {
+        call.set_object(&uploaded.object.object);
+    }
+    call.finish(result.as_ref().map(|_| "stored"));
+    result
 }
 
 fn no_progress() -> Failure {

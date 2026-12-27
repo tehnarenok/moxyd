@@ -1,7 +1,5 @@
 # moxyd_config specification
 
-Status: draft, 2026-12-26
-
 Turns the text of the config file into the configs of the other crates: checked, with defaults, and with every inherited value filled in.
 
 | In scope | Out of scope |

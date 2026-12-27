@@ -19,3 +19,8 @@ pub use error::{BoxError, Error, Result};
 pub use moxyd_types::{MediaType, ObjectId, Tenant};
 pub use storage::{ReadObject, Storage, TokenName, TokenUse};
 pub use tree::{ObjectKey, Part};
+
+/// The code in the README.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;

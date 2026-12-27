@@ -1,7 +1,5 @@
 # moxyd_core specification
 
-Status: draft, 2026-12-26
-
 Everything that is moxyd, but not HTTP: who may do what, how an upload is stored, how a variant is found or made.
 
 **The line:** "may this be done?" and "what is returned?" is decided here. "How does it look in a request or response?" is decided in `moxyd_proxy`.
@@ -387,7 +385,7 @@ JSON, encrypted like every other file if the bucket is:
 | `Encode(source)` | An image could not be encoded |
 | `Storage(source)` | The storage failed, or a file is damaged |
 
-`Storage` and `Encode` are logged here with their source, because the client gets no details. Nothing else is logged as an error: refusals are normal.
+`Storage` and `Encode` are logged here with their source, because the client gets no details. Nothing else is logged as an error: refusals are normal. `Busy` because of a limit is a `warn` that names the setting.
 
 ## 10. Shutdown
 
@@ -445,6 +443,5 @@ With a filesystem storage in a temporary folder, a storage that can be made slow
 
 ## 14. Later
 
-- Spans, metrics and logs for all crates, as one task. Until then only `warn!` and `error!` where nobody else would see a problem.
 - `gc`, `list` and `verify` in v2. Like `export`, they take no `Credentials`: only `moxyd_cli` calls them.
 - Deleting one object over HTTP, v2.

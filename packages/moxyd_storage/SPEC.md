@@ -1,7 +1,5 @@
 # moxyd_storage specification
 
-Status: draft, 2026-12-25
-
 The only crate that talks to storage. It writes, reads and deletes objects, and encrypts and decrypts them as streams.
 
 Callers describe **what** they want with an `ObjectKey`. Paths, file names, encryption headers and OpenDAL types never leave this crate.
@@ -236,7 +234,7 @@ pub struct BucketConfig {
 - **S3**: multipart upload with 5 MiB parts, the smallest that S3 allows, because every write holds one in memory. A file can have up to about 48 GiB. If a write is cancelled rather than failed, for example because the client disconnected, an incomplete multipart upload may remain. A bucket lifecycle rule must clean these up.
 - **Filesystem**: the root folder must exist and its path must be valid UTF-8. It is never created, so that a typo or a disk that is not mounted stops startup.
 - **Filesystem**: objects are always written with `atomic_write_dir` set to `moxyd_tmp` inside the storage root, so it is on the same volume. Cancelled writes may leave temporary files there; `gc` removes them.
-- Transient errors are retried by OpenDAL's retry layer.
+- Transient errors are retried by OpenDAL's retry layer. Each time there is a `warn` with the name of the storage.
 
 ## 6. Errors
 

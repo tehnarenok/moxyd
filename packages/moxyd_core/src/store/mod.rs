@@ -127,13 +127,13 @@ impl Store {
     pub async fn clean_up(&self, object: &ObjectId) {
         #[cfg(any(test, feature = "internals"))]
         if let Err(err) = self.faults.call(Op::Delete, None).await {
-            tracing::warn!(?object, %err, "a failed upload was not removed");
+            tracing::warn!(%object, %err, "a failed upload was not removed");
             return;
         }
 
         if let Err(err) = self.storage.delete(object).await {
             let error = &err as &dyn std::error::Error;
-            tracing::warn!(?object, error, "a failed upload was not removed");
+            tracing::warn!(%object, error, "a failed upload was not removed");
         }
     }
 
@@ -162,10 +162,14 @@ impl Store {
         file: Option<&str>,
         err: moxyd_image::Error,
     ) -> Error {
+        if let moxyd_image::Error::TooLarge(reason) = &err {
+            // The client does not learn why.
+            tracing::debug!(%object, file, reason, "an image is too large");
+        }
         let err = Error::from(err);
         if let Error::Encode(source) = &err {
             let error = &**source as &dyn std::error::Error;
-            tracing::error!(?object, file, error, "encoding failed");
+            tracing::error!(%object, file, error, "encoding failed");
         }
         err
     }
@@ -200,6 +204,6 @@ fn token_failed(err: moxyd_storage::Error) -> Error {
 fn storage_failed(key: &ObjectKey, err: impl Into<BoxError>) -> Error {
     let err: BoxError = err.into();
     let error = &*err as &dyn std::error::Error;
-    tracing::error!(object = ?key.object, part = ?key.part, error, "the storage failed");
+    tracing::error!(object = %key.object, part = ?key.part, error, "the storage failed");
     Error::Storage(err.into())
 }

@@ -103,7 +103,7 @@ async fn process(
     let pipelines = outputs.iter().map(Pipeline::new).collect::<Result<_>>()?;
     processor
         .start(
-            queue.map_err(|_| Error::Busy)?,
+            queue.map(Place::new).map_err(|_| Error::Busy)?,
             Bytes::new(),
             source,
             pipelines,
@@ -220,7 +220,7 @@ async fn memory_is_given_in_order() {
     let inner = &processor.inner;
     let admit = |memory: u64| {
         let queue = inner.queue.clone().try_acquire_owned().unwrap();
-        Box::pin(inner.admit(queue, memory))
+        Box::pin(inner.admit(Place::new(queue), memory))
     };
 
     let first = admit(40 << 20).await.unwrap();
@@ -389,7 +389,11 @@ async fn a_stalled_input_frees_the_queue() {
 async fn unused_memory_is_returned() {
     let processor = processor(1, 64 << 20, 1);
     let queue = processor.inner.queue.clone().try_acquire_owned().unwrap();
-    let mut permits = processor.inner.admit(queue, 40 << 20).await.unwrap();
+    let mut permits = processor
+        .inner
+        .admit(Place::new(queue), 40 << 20)
+        .await
+        .unwrap();
 
     permits.shrink_memory((10 << 20) - 1);
     assert_eq!(free(&processor).1, 54 << 10);
@@ -551,7 +555,7 @@ async fn a_result_above_the_estimate_takes_free_memory_or_fails() {
     let total = free(&processor).1;
     let admit = |memory: u64| {
         let queue = processor.inner.queue.clone().try_acquire_owned().unwrap();
-        processor.inner.admit(queue, memory)
+        processor.inner.admit(Place::new(queue), memory)
     };
 
     let mut permits = admit(4 << 20).await.unwrap();
