@@ -3,16 +3,11 @@
 
 use std::{collections::HashMap, net::SocketAddr, time::Duration};
 
-/// First segments of paths outside of the prefix, such as the health check
-/// `/ping`. The prefix cannot be one of them.
-pub const DENIED_PREFIXES: [&str; 1] = ["ping"];
+use moxyd_auth::PublicUrl;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProxyConfig {
     pub listen: SocketAddr,
-    /// First segment of every path, without slashes. Not one of
-    /// [`DENIED_PREFIXES`].
-    pub prefix: String,
     /// Name of the cookie with a read token.
     pub cookie: String,
     /// Only for unknown buckets, every other has its own.
@@ -27,8 +22,9 @@ pub struct ProxyConfig {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BucketHttp {
-    /// How clients reach the bucket. Can be only a path.
-    pub public_url: String,
+    /// How clients reach the bucket. Only for URLs in responses, routes do not
+    /// depend on it.
+    pub public_url: PublicUrl,
     pub cors: Cors,
     /// Whether `_session` is enabled.
     pub session: bool,

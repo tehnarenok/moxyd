@@ -69,7 +69,7 @@ The first value that is set wins:
 | `ttl` | tenant, bucket, `never` |
 | `images.serve_orig` | tenant, bucket, `false` |
 | `cors` | bucket, server, none. The whole list is replaced, never merged |
-| `public_url` | bucket, `server.public_url` + `/<bucket>`, `/<prefix>/<bucket>` |
+| `public_url` | bucket, server. There is no default. Replaced as a whole, never merged: a bucket that sets only `base` has `with_moxyd: true` |
 | `quality`, for each format on its own | variant, bucket, default of the format |
 
 Everything else belongs to one level and is not inherited. Objects without a tenant use the settings of the bucket.
@@ -124,15 +124,15 @@ What a constructor checks (`Storage::new`, `Verifier::new`, `ImageProcessor::new
 
 **Names**
 
-- Buckets, tenants and variants are valid names (`moxyd_types::is_name`). `prefix` is one URL segment and not `ping`, `cookie` a valid cookie name.
+- Buckets, tenants and variants are valid names (`moxyd_types::is_name`). `cookie` is a valid cookie name.
 
 **Buckets**
 
 - There is at least one. `files` or `images` is enabled.
 - `storage` names a storage that exists. `Storage::new` checks this too, but its message quotes the name, which can be the variable of a secret.
 - `max_size`, `max_pixels`, `ttl` and all timeouts are above 0. `max_age` may be 0.
-- `Urls::new` of `moxyd_auth` accepts all `public_url`. This finds invalid and repeated ones.
-- No `public_url` hides objects of another bucket: if one continues that of another, the next segment is not a tenant of that other bucket, and not `files` or `images` if they are enabled there. With `https://x.com` for `a` and `https://x.com/b` for `b`, `a` cannot have a tenant `b`.
+- Every bucket has a `public_url`, its own or the one of the server.
+- `Urls::new` of `moxyd_auth` accepts all `public_url`. This finds invalid ones and those that overlap.
 - `require_tenant` needs at least one tenant.
 - `files.allow` is not empty.
 - Enabled `images` can be read: there is a variant, or `serve_orig` is on in the bucket or in a tenant.

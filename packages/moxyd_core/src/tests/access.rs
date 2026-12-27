@@ -26,7 +26,14 @@ fn object(place: Place, media: MediaType, created: u64) -> ObjectId {
 
 /// The query of a signed URL.
 fn sign(signer: &Signer, object: &ObjectId, name: UrlName, now: u64) -> String {
-    let urls = Urls::new(&[(BUCKET, "/media")]).unwrap();
+    let urls = Urls::new(&[(
+        BUCKET,
+        &moxyd_auth::PublicUrl {
+            base: "https://media.example.com".into(),
+            with_moxyd: true,
+        },
+    )])
+    .unwrap();
     let url = urls.build(object, name).unwrap();
     let signed = signer.sign_url(&url, HOUR, at(now)).unwrap();
     signed.split_once('?').unwrap().1.into()

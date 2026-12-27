@@ -7,6 +7,7 @@ use std::{
     time::Duration,
 };
 
+use moxyd_auth::PublicUrl;
 use moxyd_core::{CoreConfig, CoreLimits, Parameter};
 use moxyd_image::{Output, OutputFormat, Quality, SourceFormat};
 use moxyd_proxy::{BucketHttp, Caching, ProxyConfig};
@@ -18,7 +19,6 @@ use crate::{
 };
 
 const LISTEN: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 8080);
-const PREFIX: &str = "media";
 const COOKIE: &str = "moxyd_token";
 const RESPONSE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
@@ -54,7 +54,7 @@ pub fn resolve(raw: raw::Config) -> Config {
     let mut core_buckets = HashMap::new();
     let mut proxy_buckets = HashMap::new();
     for (name, bucket) in buckets {
-        proxy_buckets.insert(name.clone(), http(&server, &name, &bucket));
+        proxy_buckets.insert(name.clone(), http(&server, &bucket));
         storage_buckets.insert(
             name.clone(),
             BucketConfig {
@@ -87,7 +87,6 @@ pub fn resolve(raw: raw::Config) -> Config {
         },
         proxy: ProxyConfig {
             listen: server.listen.unwrap_or(LISTEN),
-            prefix: prefix(&server).into(),
             cors: cors([server.cors.as_ref()]),
             response_idle_timeout: server
                 .response_idle_timeout
@@ -99,16 +98,13 @@ pub fn resolve(raw: raw::Config) -> Config {
     }
 }
 
-pub fn prefix(server: &raw::Server) -> &str {
-    server.prefix.as_deref().unwrap_or(PREFIX)
-}
-
-pub fn public_url(server: &raw::Server, name: &str, bucket: &raw::Bucket) -> String {
-    match (&bucket.public_url, &server.public_url) {
-        (Some(url), _) => url.clone(),
-        (None, Some(url)) => format!("{url}/{name}"),
-        (None, None) => format!("/{}/{name}", prefix(server)),
-    }
+/// The first one that is set, as a whole.
+pub fn public_url<const N: usize>(levels: [Option<&raw::PublicUrl>; N]) -> Option<PublicUrl> {
+    let url = levels.into_iter().flatten().next()?;
+    Some(PublicUrl {
+        base: url.base.clone(),
+        with_moxyd: url.with_moxyd,
+    })
 }
 
 /// The first list that is set, also if it is empty.
@@ -121,7 +117,7 @@ pub fn cors<const N: usize>(levels: [Option<&raw::Cors>; N]) -> moxyd_proxy::Cor
     }
 }
 
-fn http(server: &raw::Server, name: &str, bucket: &raw::Bucket) -> BucketHttp {
+fn http(server: &raw::Server, bucket: &raw::Bucket) -> BucketHttp {
     let caching = |tenant: Option<&raw::Tenant>| {
         let cdn = tenant.and_then(|tenant| tenant.cdn).or(bucket.cdn);
         let max_age = tenant.and_then(|tenant| tenant.max_age).or(bucket.max_age);
@@ -135,7 +131,8 @@ fn http(server: &raw::Server, name: &str, bucket: &raw::Bucket) -> BucketHttp {
     };
 
     BucketHttp {
-        public_url: public_url(server, name, bucket),
+        public_url: public_url([bucket.public_url.as_ref(), server.public_url.as_ref()])
+            .expect("`check` has found one for every bucket"),
         cors: cors([bucket.cors.as_ref(), server.cors.as_ref()]),
         session: bucket.session,
         no_tenant: caching(None),

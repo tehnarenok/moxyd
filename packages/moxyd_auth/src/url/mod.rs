@@ -12,23 +12,35 @@ use crate::{
     error::{Error, Result},
 };
 
+/// First segment of every path of objects in moxyd. The proxy uses it too.
+pub const ROOT: &str = "moxyd";
 const TEMPLATE: &str = "{variant}";
 /// Stands for all variants in a signed text. Not a valid name of one.
 const ALL_VARIANTS: &str = "*";
 /// A valid id where none is needed.
 const ANY_ID: Uuid = Uuid::from_u128(0x7000_8000_0000_0000_0000);
 
+/// How clients reach moxyd: `<base>/moxyd/<bucket>/…`, or without `/moxyd`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PublicUrl {
+    /// A full `http(s)` URL without a trailing slash. Can have a path.
+    pub base: String,
+    /// `false` if a reverse proxy adds `/moxyd`.
+    pub with_moxyd: bool,
+}
+
 /// Buckets and their `public_url`, the same values as in the config of moxyd.
 #[derive(Clone, Debug)]
 pub struct Urls {
-    /// The longest `public_url` first.
     buckets: Vec<Bucket>,
 }
 
 #[derive(Clone, Debug)]
 struct Bucket {
     name: String,
-    public_url: String,
+    /// Of all its URLs, up to the slash after its name. Never the start of the
+    /// one of another bucket, so a URL belongs to at most one.
+    start: String,
 }
 
 /// The last segment of a URL. `Template` and `Variant` exist only for images.
@@ -42,7 +54,7 @@ pub enum UrlName {
 }
 
 /// `/<bucket>/<scope>/<type>/<id>/<name>`, the part of a URL that belongs to
-/// moxyd. The proxy parses requests into it, after removing the prefix, and uses
+/// moxyd. The proxy parses requests into it, after removing `/moxyd`, and uses
 /// only this for tokens, signatures and storage.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ObjectPath {
@@ -80,14 +92,14 @@ pub struct Expected<'a> {
 }
 
 impl Urls {
-    /// Takes pairs of a bucket and its `public_url`. As in the config of moxyd,
-    /// this can also be only a path, if moxyd has no `public_url`.
-    pub fn new(buckets: &[(&str, &str)]) -> Result<Self> {
+    /// Takes pairs of a bucket and its `public_url`. Several can have the same
+    /// one.
+    pub fn new(buckets: &[(&str, &PublicUrl)]) -> Result<Self> {
         let mut checked: Vec<Bucket> = Vec::with_capacity(buckets.len());
 
         for &(name, public_url) in buckets {
             // The URL is not quoted, it could contain a password.
-            let fail = |reason| {
+            let fail = |reason: &str| {
                 Err(Error::InvalidConfig(format!(
                     "`public_url` of bucket {name:?}: {reason}"
                 )))
@@ -96,22 +108,29 @@ impl Urls {
             if !is_name(name) {
                 return fail("invalid bucket name");
             }
-            if !is_public_url(public_url) {
-                return fail("not an http(s) URL, or it has a trailing slash, query or fragment");
+            if let Err(reason) = check_base(&public_url.base) {
+                return fail(reason);
             }
             if checked.iter().any(|bucket| bucket.name == name) {
                 return fail("the bucket is repeated");
             }
-            if checked.iter().any(|bucket| bucket.public_url == public_url) {
-                return fail("another bucket has the same URL");
+            let start = public_url.start(name);
+            // Otherwise a URL could be one of an object in both.
+            if let Some(other) = checked
+                .iter()
+                .find(|other| start.starts_with(&other.start) || other.start.starts_with(&start))
+            {
+                return fail(&format!(
+                    "its URLs overlap with those of bucket `{}`",
+                    other.name
+                ));
             }
             checked.push(Bucket {
                 name: name.into(),
-                public_url: public_url.into(),
+                start,
             });
         }
 
-        checked.sort_by_key(|bucket| std::cmp::Reverse(bucket.public_url.len()));
         Ok(Self { buckets: checked })
     }
 
@@ -158,27 +177,29 @@ impl Urls {
             .iter()
             .find(|known| known.name == bucket)
             .ok_or(Error::InvalidRequest("unknown bucket"))?;
-
-        let url = format!("{}{path}", bucket.public_url);
-        // For example `/media` with the tenant `a`, and `/media/a`. The slash
-        // finds a `public_url` that is equal to the whole URL.
-        let found = self
-            .locate(&format!("{url}/"))
-            .map(|(found, _)| &found.name);
-        if found != Some(&bucket.name) {
-            return Err(Error::InvalidRequest(
-                "the `public_url` of another bucket hides this object",
-            ));
-        }
-        Ok(url)
+        Ok(format!(
+            "{}{}",
+            bucket.start,
+            path.strip_prefix('/').unwrap_or(path)
+        ))
     }
 
     /// The bucket, and the rest of the URL after the slash.
     fn locate<'a>(&self, url: &'a str) -> Option<(&Bucket, &'a str)> {
-        self.buckets.iter().find_map(|bucket| {
-            let rest = url.strip_prefix(&bucket.public_url)?.strip_prefix('/')?;
-            Some((bucket, rest))
-        })
+        self.buckets
+            .iter()
+            .find_map(|bucket| Some((bucket, url.strip_prefix(&bucket.start)?)))
+    }
+}
+
+impl PublicUrl {
+    /// The only place that applies `with_moxyd`.
+    fn start(&self, bucket: &str) -> String {
+        let base = &self.base;
+        match self.with_moxyd {
+            true => format!("{base}/{ROOT}/{bucket}/"),
+            false => format!("{base}/{bucket}/"),
+        }
     }
 }
 
@@ -448,16 +469,14 @@ fn parse_id(text: &str) -> Option<Uuid> {
         .filter(|id| id.hyphenated().to_string() == text)
 }
 
-/// `http(s)://host[:port][/path]`, or only `/path`.
-fn is_public_url(url: &str) -> bool {
-    let rest = match url
+/// `http(s)://host[:port][/path]`. The reason never quotes it.
+fn check_base(url: &str) -> Result<(), &'static str> {
+    const FORM: &str = "not a full http(s) URL, or it has a trailing slash, query or fragment";
+
+    let rest = url
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))
-    {
-        Some(rest) => rest,
-        None => return is_path(url),
-    };
-
+        .ok_or(FORM)?;
     let (authority, path) = match rest.find('/') {
         Some(slash) => rest.split_at(slash),
         None => (rest, ""),
@@ -467,7 +486,14 @@ fn is_public_url(url: &str) -> bool {
         && authority.bytes().all(
             |b| matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'.' | b'-' | b'_' | b':' | b'[' | b']'),
         );
-    authority_is_valid && (path.is_empty() || is_path(path))
+    if !authority_is_valid || !(path.is_empty() || is_path(path)) {
+        return Err(FORM);
+    }
+    // Most likely a mistake: it would be there twice.
+    match path.split('/').any(|segment| segment == ROOT) {
+        true => Err("`base` must not contain `/moxyd`, that is what `with_moxyd` is for"),
+        false => Ok(()),
+    }
 }
 
 /// Starts with a slash and does not end with one. Only unreserved characters,

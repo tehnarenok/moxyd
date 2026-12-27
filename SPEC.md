@@ -31,8 +31,9 @@ The first real use is a private family archive: photos and documents that must s
 ```yaml
 server:
   listen: 0.0.0.0:8080
-  prefix: media                  # first URL segment
-  public_url: https://media.example.com/media   # how clients reach the prefix, default: only the path `/<prefix>`
+  public_url:                    # how clients reach moxyd. Buckets can override
+    base: https://media.example.com   # always a full URL. Required here or in every bucket
+    with_moxyd: true             # default. false: a reverse proxy adds `/moxyd`, see section 4
   cookie: moxyd_token
   cors:
     origins: [https://app.example.com]   # sites whose scripts may call moxyd, default: none. Buckets can override
@@ -87,7 +88,7 @@ buckets:
   my-bucket:
     storage: my-storage
     access: private              # private (default) | public
-    public_url: https://media.example.com/my-bucket   # how clients reach this bucket, default: server.public_url + /<bucket>
+    public_url: { base: https://my-bucket.example.com }   # replaces server.public_url for this bucket
     cdn: none                    # none (default) | revalidate, see section 4
     max_age: 1d                  # how long browsers and CDNs keep public files and signed URLs
     cors:                        # replaces server.cors for this bucket
@@ -140,6 +141,8 @@ buckets:
 Minimal config for a private archive (each bucket is one shared space):
 
 ```yaml
+server:
+  public_url: { base: https://media.example.com }
 storages:
   main: { type: fs, path: /data }
 encryption:
@@ -163,11 +166,13 @@ buckets:
 
 **Rules**
 
+- `public_url` has no default. Without one in the server, every bucket needs its own.
+- `public_url` of a bucket **replaces** the one of the server as a whole, so `with_moxyd` is `true` again if the bucket does not repeat it.
 - `access`, `cdn`, `max_age` and `ttl` are inherited from the bucket when absent in a tenant. `never` is explicit; `null` is a config error.
 - Uploads without a tenant go to the built-in `_default` tenant, which uses the bucket settings. It cannot be declared in `tenants`; only issuer rules refer to it by name.
 - Bucket, tenant and variant names match `[a-z][a-z0-9_-]*`. A leading `_` is reserved for moxyd, so tenants may be called `files`, `images` or `default`. No other names are forbidden.
 - `pattern` is matched against the whole value. Regardless of it, values are limited to 128 bytes of `[A-Za-z0-9._-]` and cannot be `.`, `..` or `_`.
-- `public_url` is an `http(s)` URL without a trailing slash, query or fragment. moxyd uses it only to build URLs and cookie paths, never to route requests, and it ignores the `Host` header for this.
+- `public_url.base` is a full `http(s)` URL, never only a path, without a trailing slash, query or fragment. It can have a path, but no segment `moxyd`, that is what `with_moxyd` is for. moxyd uses `public_url` only to build URLs and cookie paths, never to route requests, and it ignores the `Host` header for this.
 - `cors.origins` are exact: scheme, host and port, without a path.
 - `cors` of a bucket **replaces** the one of the server, it does not add to it. An empty list allows no site. Tenants cannot override it.
 - `"*"` is allowed only in a bucket and only alone. In `server.cors` it is a config error.
@@ -209,23 +214,29 @@ prod/moxyd_data/my-bucket/users/_images/01/a2/a9/95/01a2a995-da60-7…/123/_orig
 
 - Object URLs are parsed by segment count: the last three segments are always `<type>/<id>/<name>`, and what precedes them is the scope. A tenant named `images` is therefore not ambiguous. For uploads and single deletion the same applies to `<type>` and `<type>/<id>`, and for existence checks to `<type>/<id>`.
 - `_default` is not accepted in URLs, so each object has one address.
-- A reverse proxy may use other URLs outside, as long as everything after the bucket stays the same. `public_url` tells moxyd about them:
+- **moxyd always listens at `/moxyd/<bucket>/…`.** The segment `moxyd` is fixed. It separates objects from service URLs such as `/ping`, which are for the inside and need not be public.
+- URLs for clients are `<base>/moxyd/<bucket>/…`, or `<base>/<bucket>/…` with `with_moxyd: false`.
+- If clients use other URLs than moxyd itself, a reverse proxy rewrites them, and `public_url` only tells moxyd how they look outside:
 
 ```nginx
-location /my-bucket/ { proxy_pass http://moxyd:8080/media/my-bucket/; }
+# base: https://example.com/media
+location /media/moxyd/ { proxy_pass http://moxyd:8080/moxyd/; }
+
+# base: https://media.example.com, with_moxyd: false
+location / { proxy_pass http://moxyd:8080/moxyd/; }
 ```
 
 | Request | Purpose | Token |
 |---|---|---|
-| `POST /<prefix>/<bucket>/<scope>/<type>?token=…` | Upload, raw body | Write |
-| `GET, HEAD /<prefix>/<bucket>/<scope>/<type>/<id>/_orig` | Original, supports `Range`. For images only if `serve_orig` is on | Read or signed URL, if private |
-| `HEAD /<prefix>/<bucket>/<scope>/<type>/<id>` | Check that an object exists, reads only `_meta`. There is no `GET` | Read, if private |
-| `GET, HEAD /<prefix>/<bucket>/<scope>/images/<id>/<variant>` | Variant, format chosen by `Accept` | Read or signed URL, if private |
-| `GET, HEAD /<prefix>/<bucket>/<scope>/images/<id>/<variant>.<format>` | Variant in an explicit format | Read or signed URL, if private |
-| `DELETE /<prefix>/<bucket>/<scope>/<type>/<id>` | Delete an object | Delete |
-| `GET, HEAD /ping` | For Docker and load balancers: 200, or 503 during shutdown. Outside of the prefix, so the prefix cannot be `ping` | None |
-| `POST /<prefix>/<bucket>/_session` | Store a read token as a cookie (needs `session`) | Read, in `Authorization` |
-| `DELETE /<prefix>/<bucket>/_session` | Remove this cookie | None |
+| `POST /moxyd/<bucket>/<scope>/<type>?token=…` | Upload, raw body | Write |
+| `GET, HEAD /moxyd/<bucket>/<scope>/<type>/<id>/_orig` | Original, supports `Range`. For images only if `serve_orig` is on | Read or signed URL, if private |
+| `HEAD /moxyd/<bucket>/<scope>/<type>/<id>` | Check that an object exists, reads only `_meta`. There is no `GET` | Read, if private |
+| `GET, HEAD /moxyd/<bucket>/<scope>/images/<id>/<variant>` | Variant, format chosen by `Accept` | Read or signed URL, if private |
+| `GET, HEAD /moxyd/<bucket>/<scope>/images/<id>/<variant>.<format>` | Variant in an explicit format | Read or signed URL, if private |
+| `DELETE /moxyd/<bucket>/<scope>/<type>/<id>` | Delete an object | Delete |
+| `GET, HEAD /ping` | For Docker and load balancers: 200. During shutdown moxyd accepts no connections. Not under `/moxyd` | None |
+| `POST /moxyd/<bucket>/_session` | Store a read token as a cookie (needs `session`) | Read, in `Authorization` |
+| `DELETE /moxyd/<bucket>/_session` | Remove this cookie | None |
 
 There is no request for listing, and none to delete everything of one user. Backends keep the URLs of their objects themselves and delete them one by one; `moxyd list` reads the storage directly.
 
@@ -244,7 +255,7 @@ There is no request for listing, and none to delete everything of one user. Back
   "size": 48213,
   "width": 1024,
   "height": 768,
-  "url_template": "https://media.example.com/my-bucket/users/123/images/01a2a995-da60-7…/{variant}",
+  "url_template": "https://my-bucket.example.com/moxyd/my-bucket/users/123/images/01a2a995-da60-7…/{variant}",
   "variants": {
     "small": { "formats": ["webp", "png"] }
   }
@@ -381,15 +392,15 @@ The backend never asks moxyd for a token. It signs them itself; the two only sha
 
 **URLs are opaque for a backend.** It works in its own terms: bucket, tenant, value, file or image. The SDK builds and checks upload URLs, cookies, signatures and object URLs; the details below are for SDK authors.
 
-- The paths of cookies below are those that the browser sees: the path of `public_url`.
-- **Viewing.** After login the backend sets the read token as the cookie `server.cookie`, for one tenant value such as `users/123`: `Domain=<common parent domain>; Path=/<prefix>; HttpOnly; Secure; SameSite=Lax`. One cookie covers all files of the user. It cannot be revoked before it expires, so issue it for about an hour and renew it. If several backends share the parent domain, each uses `Path=/<prefix>/<bucket>`, otherwise they overwrite each other's cookies.
+- The paths of cookies below are for `https://media.example.com/moxyd/…`. They must be what the browser sees: with a path in `base` they start with it, and with `with_moxyd: false` they have no `/moxyd`, so that `Path=/moxyd` becomes `Path=/`.
+- **Viewing.** After login the backend sets the read token as the cookie `server.cookie`, for one tenant value such as `users/123`: `Domain=<common parent domain>; Path=/moxyd; HttpOnly; Secure; SameSite=Lax`. One cookie covers all files of the user. It cannot be revoked before it expires, so issue it for about an hour and renew it. If several backends share the parent domain, each uses `Path=/moxyd/<bucket>`, otherwise they overwrite each other's cookies.
 - **Upload.** The backend checks the user's rights and returns an upload URL with a write token that lives a few minutes. The browser sends the file directly to moxyd and gets an id. The backend checks what the browser reports before saving it (section 4).
 - **Sharing one object.** The backend returns a signed URL or a signed template for all variants.
 - **Deleting.** The backend makes a delete token and sends the request itself. The browser never sees this token.
 
 ### Several cookies
 
-A browser can send several cookies with the name `server.cookie`, for example one for `/<prefix>` and one for `/<prefix>/<bucket>`. Their order means nothing.
+A browser can send several cookies with the name `server.cookie`, for example one for `/moxyd` and one for `/moxyd/<bucket>`. Their order means nothing.
 
 - Access is given if **one** of them is valid and covers the request. Grants of different tokens are not combined.
 - If none does: 403 if at least one is valid, otherwise 401.
@@ -400,7 +411,7 @@ A browser can send several cookies with the name `server.cookie`, for example on
 A backend at `example.com` cannot set a cookie for `media.net`. With `session: true` in the bucket, moxyd sets it itself. The backend sends the page the token and the URL to call, so the page does not have to know anything about moxyd:
 
 ```js
-// From the backend: { url: "https://media.net/media/app/_session", token: "…" }
+// From the backend: { url: "https://media.net/moxyd/app/_session", token: "…" }
 await fetch(url, {
   method: "POST",
   headers: { Authorization: `Bearer ${token}` },
@@ -408,7 +419,7 @@ await fetch(url, {
 });
 ```
 
-- moxyd verifies the token and answers `204` with `Set-Cookie: <server.cookie>=<token>; Path=<path of the bucket's public_url>; Max-Age=<rest of its lifetime>; HttpOnly; Secure; SameSite=None; Partitioned`. After that `<img>` works as usual. The page renews the cookie the same way before it expires.
+- moxyd verifies the token and answers `204` with `Set-Cookie: <server.cookie>=<token>; Path=<path of the bucket for clients>; Max-Age=<rest of its lifetime>; HttpOnly; Secure; SameSite=None; Partitioned`. After that `<img>` works as usual. The page renews the cookie the same way before it expires.
 - The cookie is valid for one bucket. Sites with different buckets do not overwrite each other's cookies. A page that uses several buckets calls the URL of each.
 - Only read tokens with a grant for this bucket are accepted, otherwise 403. They are taken only from the `Authorization` header, never from the URL.
 - `Origin` must be one of the exact origins of the bucket, otherwise 403, for `DELETE` too. Without this, another site could replace the user's cookie.
@@ -437,8 +448,8 @@ signing_key = HMAC-SHA256(day_key, purpose)                     // "token" or "u
 Give read access to one object without a cookie. They are never used for uploads or deletion. There are two forms, for one exact URL and for all variants of an image:
 
 ```
-https://media.example.com/my-bucket/users/123/images/<id>/small?key=backend-1&iat=1798189200&exp=1798192800&sig=…
-https://media.example.com/my-bucket/users/123/images/<id>/{variant}?for=variants&key=backend-1&iat=…&exp=…&sig=…
+https://my-bucket.example.com/moxyd/my-bucket/users/123/images/<id>/small?key=backend-1&iat=1798189200&exp=1798192800&sig=…
+https://my-bucket.example.com/moxyd/my-bucket/users/123/images/<id>/{variant}?for=variants&key=backend-1&iat=…&exp=…&sig=…
 ```
 
 ```
@@ -462,7 +473,7 @@ sig = base64url(HMAC-SHA256(signing_key("url"), text))
 
 - **The order and the content of these lines belong to the protocol.** They name the object and do not follow the URL, so a new structure of URLs would not change any signature.
 - An empty line is not left out. No field can contain a line break, a tenant or a value is never empty, and no variant can be called `_orig` or `*`, so two objects never have the same text.
-- The domain, the prefix and other query parameters are not signed, so a reverse proxy can change them. A percent-encoded path is rejected.
+- Everything before the bucket and other query parameters are not signed, so a reverse proxy can change them. A percent-encoded path is rejected.
 - With `for=variants` line 7 is `*`. It covers every variant in every format, also those added to the config later, but **never `_orig`**, which can contain GPS data.
 - Without it, `small`, `small.webp` and `_orig` need separate signatures. `/small` still chooses the format by `Accept`.
 - Config still applies: a signed `_orig` returns 404 when `serve_orig` is off, and expired objects stay expired.

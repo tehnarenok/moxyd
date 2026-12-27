@@ -36,7 +36,6 @@ The caller opens the `listener` at `ProxyConfig::listen` and turns SIGTERM and S
 ```rust
 pub struct ProxyConfig {
     pub listen: SocketAddr,               // 0.0.0.0:8080
-    pub prefix: String,                   // media
     pub cookie: String,                   // moxyd_token
     pub cors: Cors,                       // only for unknown buckets
     /// Longest time without progress while a response is sent.
@@ -47,7 +46,7 @@ pub struct ProxyConfig {
 }
 
 pub struct BucketHttp {
-    pub public_url: String,
+    pub public_url: PublicUrl,            // moxyd_auth
     pub cors: Cors,
     pub session: bool,
     pub no_tenant: Caching,               // for objects without a tenant
@@ -70,17 +69,19 @@ As in `CoreConfig`, nothing means "inherited". `Proxy::new` creates `Urls` of `m
 
 ## 3. Requests
 
-The prefix is removed, and the rest is given to the parsers of `moxyd_auth`. There is no second description of the URL structure in this crate.
+`/moxyd` (`moxyd_auth::ROOT`) is removed, and the rest is given to the parsers of `moxyd_auth`. There is no second description of the URL structure in this crate.
 
-| Method | Path after the prefix | Call |
+| Method | Path after `/moxyd` | Call |
 |---|---|---|
 | `POST` | `UploadPath` | `Core::upload` |
 | `GET`, `HEAD` | `ObjectPath` | `Core::open`, then `Found::read` |
 | `HEAD` | An object without a name | `Core::exists`: 200 or 404 |
 | `OPTIONS` | Any | Section 6 |
-| `GET`, `HEAD` | `/ping`, without the prefix | 200 `pong`, or 503 during shutdown. No storage access |
+| `GET`, `HEAD` | `/ping`, without `/moxyd` | 200 `pong`. No storage access |
 
-- A path that no parser accepts is 404. A valid path with another method is 405 with `Allow`.
+- Everything outside of `/moxyd/`, except `/ping`, is 404. So is a path that no parser accepts. The only exception is `OPTIONS`, which is answered for any path.
+- `with_moxyd` changes only the URLs in responses, not the routes.
+- A valid path with another method is 405 with `Allow`.
 - The path is used as received. Percent-encoded paths are not decoded, so they are 404.
 - `DELETE` is 405 until deletion is implemented (v2), `_session` is 404 until it is (later). Both are described in the root spec.
 
@@ -141,7 +142,7 @@ If the storage fails while the body is being sent, the connection is closed. The
 
 Rules are in the root spec. A layer around all routes, so that no error response is without headers.
 
-- The first segment after the prefix is the bucket. Its `cors` applies, or `ProxyConfig::cors` if there is no such bucket.
+- The first segment after `/moxyd` is the bucket. Its `cors` applies, or `ProxyConfig::cors` if there is no such bucket.
 - `OPTIONS` with `Access-Control-Request-Method` is a preflight: 204 without a call of `Core`, with `Access-Control-Max-Age` of `PREFLIGHT_MAX_AGE` (1 hour). Every other `OPTIONS` is 204 with `Allow`.
 - Request headers: `Content-Type`, `Range`, `If-None-Match`, and `Authorization` once `_session` exists. Exposed: `ETag`, `Content-Range`, `Retry-After`.
 
@@ -162,7 +163,8 @@ Written by hand instead of with `tower-http`, whose layer has one configuration 
 | `InvalidImage` | 422 | `invalid_image` |
 | `Input` | 400, usually nobody receives it | `bad_request` |
 | `Busy` | 503, `Retry-After` of `RETRY_AFTER` (5 seconds) | `busy` |
-| `Storage`, `Encode`, and everything unexpected | 500 | `internal` |
+| `Storage`, `Encode`, a panic, and everything unexpected | 500 | `internal` |
+| Not from `moxyd_core`: another method, section 3 | 405, `Allow` | `method_not_allowed` |
 
 ```json
 { "error": "type_not_allowed", "message": "this type of file is not allowed" }
@@ -176,15 +178,16 @@ Written by hand instead of with `tower-http`, whose layer has one configuration 
 
 **HTTP/1.1 only.** moxyd is behind a reverse proxy or a CDN, and those use HTTP/1.1 to it. With HTTP/2 one slow stream could not be recognized by watching the connection.
 
-- **A client that reads nothing** for `response_idle_timeout` is disconnected. A generated variant is held in memory until it is sent, so such clients could otherwise fill the memory limit of `moxyd_image`. axum and hyper have no such limit; the socket is wrapped, and the timer runs only while a write is waiting.
+- **A client that reads nothing** for `response_idle_timeout` is disconnected. A generated variant is held in memory until it is sent, so such clients could otherwise fill the memory limit of `moxyd_image`. axum and hyper have no such limit; the socket is wrapped, and the timer runs only while a write is waiting. What counts is how much the client has acknowledged, not how much the system has accepted: Linux takes megabytes into its own buffer from which nobody reads. The client is disconnected after one to two timeouts.
 - A client that reads very slowly, but does read, is not disconnected. A reverse proxy that buffers responses protects from this.
-- Request headers must arrive within `HEADER_TIMEOUT` (10 seconds).
+- Request headers must arrive within `HEADER_TIMEOUT` (10 seconds) after their first byte.
+- A connection without a request is closed after `IDLE_TIMEOUT` (75 seconds). This is longer than the 60 seconds after which nginx and most load balancers close it themselves. If moxyd were first, it could close a connection into which they are just sending an upload, and nobody repeats a `POST`.
 - The limit for slow uploads is in `moxyd_core`.
 - If a client goes away, its request is dropped. Uploads that were received completely and running generations are finished by `Core`.
 
 **Shutdown,** after `stop`, all within `shutdown_timeout`:
 
-1. `/ping` is 503, no new connections, idle ones are closed.
+1. No new connections, idle ones are closed. A load balancer sees this at `/ping` too, there is no special status for it.
 2. Wait for running requests.
 3. `Core::shutdown` with the remaining time.
 4. Close what is left and log how many.
@@ -224,7 +227,7 @@ With a real `Core` on a temporary folder. Most call the router directly, section
 - **CORS:** listed, unlisted and no origin; `"*"`; unknown bucket; the headers on every error; `Vary: Origin` always.
 - **Credentials:** 5 cookies, two `Cookie` headers; no token or signature in a response or a log.
 - **Refused upload:** the client that is still sending gets the status.
-- **Slow client:** stops reading, is disconnected, and the memory is free again. A slow generation is not mistaken for a slow client.
+- **Slow client:** stops reading, is disconnected after at most two timeouts, and the memory is free again; with and without `Content-Length`. One that reads slowly is not. Both also on Linux, whose sockets behave differently. A slow generation is not mistaken for a slow client.
 - **Shutdown:** a running upload is finished, a new one refused; the timeout is kept.
 
 ## 12. Later

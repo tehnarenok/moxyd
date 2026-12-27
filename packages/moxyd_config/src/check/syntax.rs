@@ -2,14 +2,6 @@
 
 use std::net::Ipv6Addr;
 
-/// One segment of a URL that needs no escaping.
-pub fn is_segment(text: &str) -> bool {
-    !matches!(text, "" | "." | "..")
-        && text.bytes().all(
-            |b| matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'~' | b'-'),
-        )
-}
-
 /// A `token` of RFC 9110.
 pub fn is_cookie_name(text: &str) -> bool {
     !text.is_empty()
@@ -131,14 +123,7 @@ mod tests {
     }
 
     #[test]
-    fn segments_and_cookies() {
-        for ok in ["media", "a.b", "~A-1_"] {
-            assert!(is_segment(ok), "{ok}");
-        }
-        for bad in ["", ".", "..", "a/b", "/a", "a b", "é", "a%20b"] {
-            assert!(!is_segment(bad), "{bad}");
-        }
-
+    fn cookies() {
         for ok in ["moxyd_token", "__Host-a", "a.b"] {
             assert!(is_cookie_name(ok), "{ok}");
         }

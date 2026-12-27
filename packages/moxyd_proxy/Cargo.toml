@@ -5,3 +5,28 @@ edition = "2024"
 license.workspace = true
 
 [dependencies]
+axum = { version = "0.8.9", default-features = false }
+bytes = "1.12.2"
+futures = "0.3.34"
+# At least this version: a body whose connection is gone ends with an error, not
+# like a complete one.
+hyper = { version = "1.12.0", features = ["http1", "server"] }
+hyper-util = { version = "0.1.21", features = ["service", "tokio"] }
+libc = "0.2.191"
+moxyd_auth = { path = "../moxyd_auth" }
+moxyd_core = { path = "../moxyd_core" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.24"
+tokio = { version = "1.55.0", features = ["macros", "net", "rt", "sync", "time"] }
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+base64 = "0.23.1"
+http-body-util = "0.1.5"
+moxyd_core = { path = "../moxyd_core", features = ["internals"] }
+moxyd_image = { path = "../moxyd_image" }
+moxyd_storage = { path = "../moxyd_storage" }
+tempfile = "3.27.0"
+tokio = { version = "1.55.0", features = ["io-util", "rt-multi-thread", "test-util"] }
+tower = { version = "0.5.3", features = ["util"] }

@@ -8,10 +8,10 @@ use std::collections::HashSet;
 use moxyd_auth::{RuleTenant, Urls};
 use moxyd_core::Parameter;
 use moxyd_image::SourceFormat;
-use moxyd_proxy::{Cors, DENIED_PREFIXES};
+use moxyd_proxy::Cors;
 use moxyd_types::is_name;
 
-use self::syntax::{check_origin, is_cookie_name, is_segment};
+use self::syntax::{check_origin, is_cookie_name};
 use crate::{
     error::{Error, Problems, join},
     raw, resolve,
@@ -42,18 +42,6 @@ pub fn check(config: &raw::Config, expanded: &Expanded) -> Result<(), Error> {
 }
 
 fn server(server: &raw::Server, problems: &mut Problems) {
-    let prefix = resolve::prefix(server);
-    if !is_segment(prefix) {
-        problems.add(
-            "server.prefix",
-            "must be one segment of a URL, without slashes: `[A-Za-z0-9._~-]+`",
-        );
-    } else if DENIED_PREFIXES.contains(&prefix) {
-        problems.add(
-            "server.prefix",
-            format!("`{prefix}` is reserved for the health check"),
-        );
-    }
     if let Some(cookie) = &server.cookie
         && !is_cookie_name(cookie)
     {
@@ -260,16 +248,16 @@ fn origins(cors: &raw::Cors, path: &str, any_allowed: bool, problems: &mut Probl
 
 /// `Urls::new` stops at the first problem, so buckets are added one by one.
 fn public_urls(config: &raw::Config, problems: &mut Problems) {
-    let server = &config.server;
     let reason = |err: moxyd_auth::Error| {
         // The path already names the setting and the bucket.
         let text = err.to_string();
         text.rsplit(": ").next().unwrap_or_default().to_owned()
     };
 
-    // Otherwise every bucket would report it.
-    let inherited_is_valid = match &server.public_url {
-        None => is_segment(resolve::prefix(server)),
+    // Reported here, otherwise every bucket would do it.
+    let inherited = resolve::public_url([config.server.public_url.as_ref()]);
+    let inherited_is_valid = match &inherited {
+        None => true,
         Some(url) => match Urls::new(&[("server", url)]) {
             Ok(_) => true,
             Err(err) => {
@@ -279,49 +267,27 @@ fn public_urls(config: &raw::Config, problems: &mut Problems) {
         },
     };
 
-    let urls: Vec<_> = config
-        .buckets
-        .iter()
-        .filter(|(name, bucket)| {
-            is_name(name) && (bucket.public_url.is_some() || inherited_is_valid)
-        })
-        .map(|(name, bucket)| (name, resolve::public_url(server, name, bucket)))
-        .collect();
+    let mut urls = Vec::with_capacity(config.buckets.len());
+    for (name, bucket) in &config.buckets {
+        let own = resolve::public_url([bucket.public_url.as_ref()]);
+        let is_valid = own.is_some() || inherited_is_valid;
+        match own.or_else(|| inherited.clone()) {
+            None => problems.add(
+                format!("buckets.{name}.public_url"),
+                "must be set here or in `server`",
+            ),
+            Some(url) if is_valid && is_name(name) => urls.push((name.as_str(), url)),
+            Some(_) => {}
+        }
+    }
     let mut accepted = Vec::with_capacity(urls.len());
     for (name, url) in &urls {
-        accepted.push((name.as_str(), url.as_str()));
+        accepted.push((*name, url));
         if let Err(err) = Urls::new(&accepted) {
             accepted.pop();
             problems.add(format!("buckets.{name}.public_url"), reason(err));
         }
     }
-
-    for (name, url) in &accepted {
-        for (other, other_url) in &accepted {
-            if let Some(hidden) = hidden_by(url, other_url, &config.buckets[*other]) {
-                problems.add(
-                    format!("buckets.{name}.public_url"),
-                    format!("hides objects of `{hidden}` in bucket `{other}`"),
-                );
-            }
-        }
-    }
-}
-
-/// The tenant or media type of a bucket whose objects would have URLs that
-/// belong to `url`. `Urls::new` finds only URLs that are equal, and
-/// `Urls::build` would then fail for each of these objects.
-fn hidden_by<'a>(url: &'a str, bucket_url: &str, bucket: &raw::Bucket) -> Option<&'a str> {
-    let rest = url.strip_prefix(bucket_url)?.strip_prefix('/')?;
-    let segment = rest.split('/').next()?;
-
-    let is_used = bucket.tenants.contains_key(segment)
-        || match segment {
-            "files" => bucket.files.as_ref().is_some_and(|files| files.enabled),
-            "images" => bucket.images.as_ref().is_some_and(|images| images.enabled),
-            _ => false,
-        };
-    is_used.then_some(segment)
 }
 
 /// `Storage::new` checks this too, but it quotes the name, which can be the

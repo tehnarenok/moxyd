@@ -1,6 +1,6 @@
 use std::{collections::HashMap, time::Duration};
 
-use moxyd_auth::{MaxLifetime, Op, Rule, RuleTenant, Verifier};
+use moxyd_auth::{MaxLifetime, Op, PublicUrl, Rule, RuleTenant, Verifier};
 use moxyd_config::{Config, Error};
 use moxyd_core::{
     Access, Bucket, CoreLimits, Files, Images, Mode, Parameter, Tenant, Unknown, Variant,
@@ -67,12 +67,24 @@ fn problems(text: &str) -> Vec<String> {
     }
 }
 
-/// A bucket `b` with these settings, and more at the top level.
+/// A bucket `b` with these settings, and more at the top level. Has a
+/// `public_url` if they do not have one.
 fn bucket_with(settings: &str, top: &str) -> String {
+    let url = match settings.contains("public_url") || top.contains("public_url") {
+        true => "",
+        false => "    public_url: { base: https://example.com }\n",
+    };
     format!(
-        "storages: {{ main: {{ type: fs, path: /data }} }}\n{top}\nbuckets:\n  b:\n    storage: main\n{}",
+        "storages: {{ main: {{ type: fs, path: /data }} }}\n{top}\nbuckets:\n  b:\n    storage: main\n{url}{}",
         indent(settings, 4)
     )
+}
+
+fn public_url(base: &str, with_moxyd: bool) -> PublicUrl {
+    PublicUrl {
+        base: base.into(),
+        with_moxyd,
+    }
 }
 
 fn indent(text: &str, by: usize) -> String {
@@ -234,7 +246,6 @@ fn full_example() {
         proxy,
         ProxyConfig {
             listen: "0.0.0.0:8080".parse().unwrap(),
-            prefix: "media".into(),
             cookie: "moxyd_token".into(),
             cors: Cors::Origins(vec!["https://app.example.com".into()]),
             response_idle_timeout: Duration::from_secs(30),
@@ -242,7 +253,7 @@ fn full_example() {
             buckets: map([(
                 "my-bucket",
                 BucketHttp {
-                    public_url: "https://media.example.com/my-bucket".into(),
+                    public_url: public_url("https://my-bucket.example.com", true),
                     cors: Cors::Origins(vec!["https://admin.example.com".into()]),
                     session: false,
                     no_tenant: CACHING,
@@ -310,7 +321,6 @@ fn minimal_example() {
         proxy,
         ProxyConfig {
             listen: "0.0.0.0:8080".parse().unwrap(),
-            prefix: "media".into(),
             cookie: "moxyd_token".into(),
             cors: Cors::None,
             response_idle_timeout: Duration::from_secs(30),
@@ -318,7 +328,7 @@ fn minimal_example() {
             buckets: map([(
                 "family",
                 BucketHttp {
-                    public_url: "/media/family".into(),
+                    public_url: public_url("https://media.example.com", true),
                     cors: Cors::None,
                     session: false,
                     no_tenant: CACHING,
@@ -473,27 +483,21 @@ fn buckets_inherit_from_the_server() {
         assert_eq!(server_cors, unknown, "{bucket}, {server}");
     }
 
-    let own = "public_url: https://b.com";
+    let own = "public_url: { base: https://b.com }";
+    let server = "server: { public_url: { base: https://s.com/x, with_moxyd: false } }";
     for (bucket, server, expected) in [
-        ("", "", "/media/b"),
-        ("", "server: { prefix: p }", "/p/b"),
+        ("", server, public_url("https://s.com/x", false)),
+        (own, "", public_url("https://b.com", true)),
+        // Replaced as a whole, so `with_moxyd` is not the one of the server.
+        (own, server, public_url("https://b.com", true)),
         (
-            "",
-            "server: { public_url: https://s.com/x, prefix: p }",
-            "https://s.com/x/b",
-        ),
-        (own, "", "https://b.com"),
-        (
-            own,
-            "server: { public_url: https://s.com }",
-            "https://b.com",
+            "public_url: { base: https://b.com, with_moxyd: false }",
+            "server: { public_url: { base: https://s.com } }",
+            public_url("https://b.com", false),
         ),
     ] {
-        assert_eq!(
-            http(bucket, server).0.public_url,
-            expected,
-            "{bucket}, {server}"
-        );
+        let found = http(bucket, server).0.public_url;
+        assert_eq!(found, expected, "{bucket}, {server}");
     }
 }
 
@@ -878,24 +882,6 @@ fn checks() {
     // Settings of the bucket, the top level, and the path of the only problem.
     let cases: &[(&str, &str, &str, &str)] = &[
         // Names
-        (
-            files,
-            "server: { prefix: a/b }",
-            "server.prefix",
-            "one segment",
-        ),
-        (
-            files,
-            "server: { prefix: '' }",
-            "server.prefix",
-            "one segment",
-        ),
-        (
-            files,
-            "server: { prefix: ping }",
-            "server.prefix",
-            "reserved",
-        ),
         (files, "server: { cookie: a b }", "server.cookie", "cookie"),
         (
             "files: { enabled: true }\ntenants: { _default: {} }",
@@ -966,23 +952,48 @@ fn checks() {
             "encryption: true",
         ),
         (
-            "files: { enabled: true }\npublic_url: https://a.com/",
+            "files: { enabled: true }\npublic_url: { base: https://a.com/ }",
             "",
             "buckets.b.public_url",
             "trailing slash",
         ),
+        (
+            "files: { enabled: true }\npublic_url: { base: /media }",
+            "",
+            "buckets.b.public_url",
+            "not a full http(s) URL",
+        ),
+        (
+            "files: { enabled: true }\npublic_url: { base: https://a.com/moxyd }",
+            "",
+            "buckets.b.public_url",
+            "`with_moxyd`",
+        ),
+        (
+            "files: { enabled: true }\npublic_url: { with_moxyd: false }",
+            "server: { public_url: { base: https://a.com } }",
+            "buckets.b.public_url",
+            "missing field `base`",
+        ),
+        // No longer an option.
+        (
+            files,
+            "server: { prefix: media }",
+            "server.prefix",
+            "unknown field",
+        ),
         // Reported once, not for every bucket.
         (
             files,
-            "server: { public_url: ftp://a.com }",
+            "server: { public_url: { base: ftp://a.com } }",
             "server.public_url",
-            "not an http(s) URL",
+            "not a full http(s) URL",
         ),
         (
-            "files: { enabled: true }\npublic_url: /b",
-            "server: { public_url: a }",
+            "files: { enabled: true }\npublic_url: { base: https://b.com }",
+            "server: { public_url: { base: a } }",
             "server.public_url",
-            "not an http(s) URL",
+            "not a full http(s) URL",
         ),
         (
             "files: { enabled: true }\ncors: { origins: [https://a.com] }\nsession: true",
@@ -1098,7 +1109,7 @@ fn checks() {
     assert_eq!(paths("storages: {}\nbuckets: {}"), ["buckets"]);
     assert_eq!(
         paths(
-            "storages: { a: { type: fs, path: /data } }\nbuckets: { B: { storage: a, files: { enabled: true } } }"
+            "storages: { a: { type: fs, path: /data } }\nbuckets: { B: { storage: a, public_url: { base: https://a.com }, files: { enabled: true } } }"
         ),
         ["buckets.B"]
     );
@@ -1142,68 +1153,49 @@ fn top_level_options() {
 }
 
 #[test]
-fn repeated_public_urls() {
+fn missing_public_urls() {
     let text = |server: &str| {
         format!(
             "storages: {{ s: {{ type: fs, path: /data }} }}\n{server}\nbuckets:\n  \
-             a: {{ storage: s, public_url: https://x.com/c, files: {{ enabled: true }} }}\n  \
-             b: {{ storage: s, public_url: https://x.com/c, files: {{ enabled: true }} }}\n  \
+             a: {{ storage: s, files: {{ enabled: true }} }}\n  \
+             b: {{ storage: s, public_url: {{ base: https://b.com }}, files: {{ enabled: true }} }}\n  \
              c: {{ storage: s, files: {{ enabled: true }} }}"
         )
     };
-    let repeated =
-        |bucket: &str| format!("buckets.{bucket}.public_url: another bucket has the same URL");
-    assert_eq!(problems(&text("")), [repeated("b")]);
-    let server = "server: { public_url: https://x.com }";
-    assert_eq!(problems(&text(server)), [repeated("b"), repeated("c")]);
+    let missing =
+        |bucket: &str| format!("buckets.{bucket}.public_url: must be set here or in `server`");
+    assert_eq!(problems(&text("")), [missing("a"), missing("c")]);
+    let server = |base: &str| format!("server: {{ public_url: {{ base: '{base}' }} }}");
+    assert_eq!(problems(&text(&server("https://a.com"))), [""; 0]);
+    // Also of another bucket.
+    assert_eq!(problems(&text(&server("https://b.com"))), [""; 0]);
+    // Once, not for every bucket.
+    assert_eq!(paths(&text(&server(""))), ["server.public_url"]);
 }
 
-/// `https://x.com` and `https://x.com/b` are different, but objects of the tenant
-/// `b` in the first bucket have the same URLs as objects of the second.
+/// `Urls::new` finds them, here only the path is added.
 #[test]
-fn public_urls_that_hide_objects() {
-    let text = |url: &str, tenants: &str, other: &str, other_url: &str| {
+fn overlapping_public_urls() {
+    let text = |url: &str| {
         format!(
-            "storages: {{ s: {{ type: fs, path: /data }} }}\nbuckets:\n  \
-             a: {{ storage: s, public_url: {url}, files: {{ enabled: true }}, \
-             images: {{ enabled: true, serve_orig: true }}, tenants: {{ {tenants} }} }}\n  \
-             {other}: {{ storage: s, public_url: {other_url}, files: {{ enabled: true }} }}"
+            "storages: {{ s: {{ type: fs, path: /data }} }}\n\
+             server: {{ public_url: {{ base: https://x.com, with_moxyd: false }} }}\nbuckets:\n  \
+             a: {{ storage: s, files: {{ enabled: true }} }}\n  \
+             b: {{ storage: s, public_url: {{ {url} }}, files: {{ enabled: true }} }}\n  \
+             moxyd: {{ storage: s, files: {{ enabled: true }} }}"
         )
     };
-    let users = "users: { parameter: { name: id, pattern: '[0-9]+' } }";
-
-    // Nothing is hidden: no object of `a` has such a URL.
-    for (tenants, other_url) in [
-        ("", "https://x.com/b"),
-        ("c: {}", "https://x.com/b"),
-        ("b: {}", "https://x.com/bb"),
-        ("b: {}", "https://y.com/b"),
-    ] {
-        let found = problems(&text("https://x.com", tenants, "b", other_url));
-        assert!(found.is_empty(), "{tenants}, {other_url}: {found:?}");
-    }
-
-    let mut accepted = vec![];
-    for (url, tenants, other, other_url) in [
-        ("https://x.com", "b: {}", "b", "https://x.com/b"),
-        ("/media", "b: {}", "b", "/media/b"),
-        ("https://x.com", users, "b", "https://x.com/users"),
-        ("https://x.com", users, "b", "https://x.com/users/123"),
-        // Objects without a tenant.
-        ("https://x.com", "", "files", "https://x.com/files"),
-        ("https://x.com", "", "images", "https://x.com/images"),
-    ] {
-        let found = paths(&text(url, tenants, other, other_url));
-        if !found.iter().any(|path| path.ends_with(".public_url")) {
-            accepted.push(format!(
-                "{url} with {{ {tenants} }} and {other_url}: {found:?}"
-            ));
-        }
-    }
-    assert!(
-        accepted.is_empty(),
-        "not reported:\n{}",
-        accepted.join("\n")
+    let overlap = |bucket: &str, other: &str| {
+        format!("buckets.{bucket}.public_url: its URLs overlap with those of bucket `{other}`")
+    };
+    assert_eq!(problems(&text("base: https://y.com")), [""; 0]);
+    assert_eq!(
+        problems(&text("base: https://x.com/a, with_moxyd: false")),
+        [overlap("b", "a")]
+    );
+    assert_eq!(
+        problems(&text("base: https://x.com")),
+        [overlap("moxyd", "b")]
     );
 }
 
@@ -1211,12 +1203,11 @@ fn public_urls_that_hide_objects() {
 fn all_problems_at_once() {
     let config = bucket_with(
         "allow_plaintext: true\nttl: 0s\ntenants: { T: { ttl: 0s }, u: { images: { serve_orig: false } } }",
-        "server: { prefix: /, cookie: '', cors: { origins: [a, '*'] } }",
+        "server: { public_url: { base: / }, cookie: '', cors: { origins: [a, '*'] } }",
     );
     assert_eq!(
         paths(&config),
         [
-            "server.prefix",
             "server.cookie",
             "server.cors.origins[0]",
             "server.cors.origins[1]",
@@ -1226,6 +1217,7 @@ fn all_problems_at_once() {
             "buckets.b.tenants.T",
             "buckets.b.tenants.T.ttl",
             "buckets.b.tenants.u.images.serve_orig",
+            "server.public_url",
         ]
     );
 }
@@ -1347,8 +1339,8 @@ fn unknown_storages() {
     let text = |storage: &str| {
         format!(
             "storages: {{ main: {{ type: fs, path: /data }} }}\nbuckets:\n  \
-             a: {{ storage: main, files: {{ enabled: true }} }}\n  \
-             b: {{ storage: {storage}, files: {{ enabled: true }} }}"
+             a: {{ storage: main, public_url: {{ base: https://a.com }}, files: {{ enabled: true }} }}\n  \
+             b: {{ storage: {storage}, public_url: {{ base: https://a.com }}, files: {{ enabled: true }} }}"
         )
     };
 
@@ -1391,11 +1383,6 @@ fn checks_do_not_quote_variables() {
             issuer("b", key),
         ),
         (
-            "server.prefix",
-            files.into(),
-            format!("server: {{ prefix: {key} }}"),
-        ),
-        (
             "server.cookie",
             files.into(),
             "server: { cookie: 'a ${MOXYD_KEY_1}' }".into(),
@@ -1403,11 +1390,11 @@ fn checks_do_not_quote_variables() {
         (
             "server.public_url",
             files.into(),
-            format!("server: {{ public_url: {key} }}"),
+            format!("server: {{ public_url: {{ base: {key} }} }}"),
         ),
         (
             "buckets.b.public_url",
-            with(&format!("public_url: {key}")),
+            with(&format!("public_url: {{ base: {key} }}")),
             String::new(),
         ),
         (

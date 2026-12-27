@@ -5,8 +5,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use base64::Engine;
 use moxyd_auth::{
     Deletion, DerivedKey, Error, Expected, Grant, Issuer, IssuerKey, MaxLifetime, MediaType,
-    ObjectId, ObjectPath, ObjectUrl, Op, Param, Purpose, Rule, RuleTenant, Scope, Secret, Signer,
-    Target, TargetTenant, Tenant, UnixDay, Upload, UploadPath, UrlName, Urls, Verifier,
+    ObjectId, ObjectPath, ObjectUrl, Op, Param, PublicUrl, Purpose, ROOT, Rule, RuleTenant, Scope,
+    Secret, Signer, Target, TargetTenant, Tenant, UnixDay, Upload, UploadPath, UrlName, Urls,
+    Verifier,
 };
 use rand::{RngExt, SeedableRng, rngs::SmallRng};
 use serde_json::Value;
@@ -20,7 +21,9 @@ const MIDNIGHT: u64 = 1_798_243_200;
 const HOUR: Duration = Duration::from_secs(3600);
 const DAY: Duration = Duration::from_secs(86_400);
 
-const BASE: &str = "https://media.example.com/my-bucket";
+const HOST: &str = "https://media.example.com";
+/// With `/moxyd`, as by default.
+const BASE: &str = "https://media.example.com/moxyd/my-bucket";
 const ID: &str = "01a2a995-da60-7000-8000-000000000001";
 const OTHER_ID: &str = "01a2a995-da60-7000-8000-000000000002";
 
@@ -129,7 +132,14 @@ fn verifier() -> Verifier {
 }
 
 fn urls() -> Urls {
-    Urls::new(&[("my-bucket", BASE)]).unwrap()
+    Urls::new(&[("my-bucket", &public_url(HOST, true))]).unwrap()
+}
+
+fn public_url(base: &str, with_moxyd: bool) -> PublicUrl {
+    PublicUrl {
+        base: base.into(),
+        with_moxyd,
+    }
 }
 
 fn url(path: &str) -> ObjectUrl {
@@ -139,7 +149,7 @@ fn url(path: &str) -> ObjectUrl {
 /// Path as the proxy sees it, and the query.
 fn split(signed: &str) -> (String, String) {
     let (url, query) = signed.split_once('?').unwrap();
-    let path = url.strip_prefix("https://media.example.com").unwrap();
+    let path = url.strip_prefix("https://media.example.com/moxyd").unwrap();
     (path.into(), query.into())
 }
 
@@ -748,7 +758,7 @@ fn paths_without_a_name() {
             assert_eq!(upload.target(), target(tenant));
             assert_eq!(ObjectPath::parse_unnamed(&unnamed).as_ref(), Ok(&object));
 
-            let url = |path: &str| format!("https://media.example.com{path}");
+            let url = |path: &str| format!("{HOST}/moxyd{path}");
             assert_eq!(urls().build_upload(&upload), Ok(url(&path)));
             assert_eq!(urls().build_unnamed(&object), Ok(url(&unnamed)));
 
@@ -806,11 +816,6 @@ fn urls_without_a_name_are_checked() {
     ));
     let path = upload("my-bucket", Some("1/../2"));
     assert!(is_invalid_request(urls().build_upload(&path)));
-
-    // The URL would belong to the other bucket.
-    let urls = Urls::new(&[("a", "/media"), ("b", "/media/users/images")]).unwrap();
-    assert!(is_invalid_request(urls.build_upload(&upload("a", None))));
-    assert!(urls.build_upload(&upload("a", Some("1"))).is_ok());
 }
 
 #[test]
@@ -1176,15 +1181,17 @@ fn requests_and_urls_are_parsed_alike() {
 
 #[test]
 fn signature_ignores_the_public_url() {
-    let sign = |base: &str| {
-        let urls = Urls::new(&[("my-bucket", base)]).unwrap();
-        let url = urls.parse(&format!("{base}/files/{ID}/_orig")).unwrap();
+    let sign = |base: &str, with_moxyd: bool, start: &str| {
+        let urls = Urls::new(&[("my-bucket", &public_url(base, with_moxyd))]).unwrap();
+        let url = urls.parse(&format!("{start}/files/{ID}/_orig")).unwrap();
         let signed = signer().sign_url(&url, HOUR, at(NOW)).unwrap();
         signed.split_once('?').unwrap().1.to_owned()
     };
-    let query = sign(BASE);
-    assert_eq!(sign("http://localhost:8080/media/my-bucket"), query);
-    assert_eq!(sign("/media/my-bucket"), query);
+    let query = sign(HOST, true, BASE);
+    let local = "http://localhost:8080/media";
+    for (with_moxyd, start) in [(true, "/moxyd/my-bucket"), (false, "/my-bucket")] {
+        assert_eq!(sign(local, with_moxyd, &format!("{local}{start}")), query);
+    }
     let path = format!("/my-bucket/files/{ID}/_orig");
     assert_eq!(check_url(&path, &query, NOW), Ok(()));
 }
@@ -1375,8 +1382,8 @@ fn errors_do_not_quote_misplaced_secrets() {
     let text = Signer::new(SECRET, secret()).unwrap_err().to_string();
     assert!(!text.contains(SECRET), "{text}");
 
-    let url = "https://user:password@media.example.com";
-    let text = Urls::new(&[("my-bucket", url)]).unwrap_err().to_string();
+    let url = public_url("https://user:password@media.example.com", true);
+    let text = Urls::new(&[("my-bucket", &url)]).unwrap_err().to_string();
     assert!(!text.contains("password"), "{text}");
 }
 
@@ -1444,14 +1451,43 @@ fn debug_hides_secrets() {
 
 #[test]
 fn parse_and_build_are_inverse() {
-    let urls = Urls::new(&[
-        ("my-bucket", BASE),
-        ("root", "https://root.example.com"),
-        ("local", "http://localhost:8080/media/local"),
-        ("ipv6", "http://[::1]:8080"),
-        ("path", "/media/path"),
-    ])
-    .unwrap();
+    let buckets = [
+        ("my-bucket", public_url(HOST, true), BASE),
+        // Several can have the same one.
+        (
+            "same",
+            public_url(HOST, true),
+            "https://media.example.com/moxyd/same",
+        ),
+        (
+            "root",
+            public_url("https://root.example.com", false),
+            "https://root.example.com/root",
+        ),
+        (
+            "local",
+            public_url("http://localhost:8080/a/media", true),
+            "http://localhost:8080/a/media/moxyd/local",
+        ),
+        (
+            "path",
+            public_url("http://localhost:8080/a/media", false),
+            "http://localhost:8080/a/media/path",
+        ),
+        // Only a segment of the path is refused.
+        (
+            "ipv6",
+            public_url("http://[::1]:8080", true),
+            "http://[::1]:8080/moxyd/ipv6",
+        ),
+        (
+            "host",
+            public_url("http://moxyd:8080/moxyd2", true),
+            "http://moxyd:8080/moxyd2/moxyd/host",
+        ),
+    ];
+    let pairs: Vec<_> = buckets.iter().map(|(name, url, _)| (*name, url)).collect();
+    let urls = Urls::new(&pairs).unwrap();
     let tenants = [
         (None, ""),
         (Some(("public", None)), "/public"),
@@ -1467,19 +1503,13 @@ fn parse_and_build_are_inverse() {
         (UrlName::Variant("small.webp".into()), "small.webp"),
     ];
 
-    for (bucket, base) in [
-        ("my-bucket", BASE),
-        ("root", "https://root.example.com"),
-        ("local", "http://localhost:8080/media/local"),
-        ("ipv6", "http://[::1]:8080"),
-        ("path", "/media/path"),
-    ] {
+    for (bucket, _, base) in &buckets {
         for (tenant, scope) in tenants {
             for (media, media_text) in [(MediaType::Files, "files"), (MediaType::Images, "images")]
             {
                 for (name, name_text) in &names {
                     let object = ObjectId {
-                        bucket: bucket.into(),
+                        bucket: (*bucket).into(),
                         tenant: tenant.map(|(name, value)| Tenant {
                             name: name.into(),
                             value: value.map(Into::into),
@@ -1509,28 +1539,55 @@ fn parse_and_build_are_inverse() {
 #[test]
 fn foreign_urls() {
     let rest = format!("users/123/images/{ID}/small");
-    assert!(urls().parse(&format!("{BASE}/{rest}")).is_ok());
+    for (with_moxyd, moxyd) in [(true, "/moxyd"), (false, "")] {
+        let (own, other) = (
+            public_url(HOST, with_moxyd),
+            public_url("https://b.com", true),
+        );
+        let urls = Urls::new(&[("my-bucket", &own), ("other", &other)]).unwrap();
+        assert!(
+            urls.parse(&format!("{HOST}{moxyd}/my-bucket/{rest}"))
+                .is_ok()
+        );
+        assert!(
+            urls.parse(&format!("https://b.com/moxyd/other/{rest}"))
+                .is_ok()
+        );
 
-    for base in [
-        "https://media.example.org/my-bucket",
-        "http://media.example.com/my-bucket",
-        "https://media.example.com:8443/my-bucket",
-        "https://media.example.com:443/my-bucket",
-        "https://media.example.com.evil.com/my-bucket",
-        "https://user@media.example.com/my-bucket",
-        "https://media.example.com@evil.com/my-bucket",
-        "https://media.example.com/my-bucket2",
-        "https://media.example.com/my-bucket/",
-        "https://media.example.com//my-bucket",
-        "https://media.example.com/other",
-        "https://MEDIA.example.com/my-bucket",
-        "//media.example.com/my-bucket",
-        "/my-bucket",
-        " https://media.example.com/my-bucket",
-        "javascript:https://media.example.com/my-bucket",
-    ] {
-        let url = format!("{base}/{rest}");
-        assert_eq!(urls().parse(&url), Err(Error::NotMoxyd), "{url}");
+        for (host, bucket) in [
+            ("https://media.example.org", "my-bucket"),
+            ("http://media.example.com", "my-bucket"),
+            ("https://media.example.com:8443", "my-bucket"),
+            ("https://media.example.com:443", "my-bucket"),
+            ("https://media.example.com.evil.com", "my-bucket"),
+            ("https://user@media.example.com", "my-bucket"),
+            ("https://media.example.com@evil.com", "my-bucket"),
+            ("https://media.example.com/a", "my-bucket"),
+            ("https://MEDIA.example.com", "my-bucket"),
+            ("//media.example.com", "my-bucket"),
+            ("", "my-bucket"),
+            (" https://media.example.com", "my-bucket"),
+            ("javascript:https://media.example.com", "my-bucket"),
+            (HOST, "my-bucket2"),
+            (HOST, "my-bucket/"),
+            (HOST, "/my-bucket"),
+            (HOST, "unknown"),
+            // Each with the `public_url` of the other one.
+            (HOST, "other"),
+            ("https://b.com", "my-bucket"),
+        ] {
+            let url = format!("{host}{moxyd}/{bucket}/{rest}");
+            assert_eq!(urls.parse(&url), Err(Error::NotMoxyd), "{url}");
+        }
+        // `/moxyd` is missing, there although it should not be, or longer.
+        for moxyd in [
+            if with_moxyd { "" } else { "/moxyd" },
+            "/moxyd2",
+            "/moxyd/moxyd",
+        ] {
+            let url = format!("{HOST}{moxyd}/my-bucket/{rest}");
+            assert_eq!(urls.parse(&url), Err(Error::NotMoxyd), "{url}");
+        }
     }
 }
 
@@ -1611,31 +1668,49 @@ fn invalid_objects_are_not_built() {
     }
 }
 
+/// Otherwise one URL could belong to two buckets.
 #[test]
-fn longest_public_url_wins() {
-    let outer = ("outer", "https://m.example.com/media");
-    let inner = ("inner", "https://m.example.com/media/inner");
-    for buckets in [[outer, inner], [inner, outer]] {
-        let urls = Urls::new(&buckets).unwrap();
-        let parse = |path: &str| urls.parse(&format!("https://m.example.com/media/{path}"));
-
-        let url = parse(&format!("inner/images/{ID}/small")).unwrap();
-        assert_eq!(url.object().bucket, "inner");
-        assert_eq!(url.object().tenant, None);
-        let url = parse(&format!("other/images/{ID}/small")).unwrap();
-        assert_eq!(url.object().bucket, "outer");
-
-        // Would come back as an object of the other bucket.
-        let mut object = url.object().clone();
-        object.tenant.as_mut().unwrap().name = "inner".into();
-        assert!(is_invalid_request(urls.build(&object, UrlName::Orig)));
+fn overlapping_buckets() {
+    let x = "https://x.com";
+    let cases = [
+        // The first is a path inside of the other one.
+        (("a", x, false), ("b", "https://x.com/a", false), true),
+        (("a", x, false), ("b", "https://x.com/a/users", false), true),
+        (("a", x, false), ("b", "https://x.com/a", true), true),
+        // The bucket is called like the segment.
+        ((ROOT, x, false), ("b", x, true), true),
+        ((ROOT, x, true), ("b", x, true), false),
+        ((ROOT, x, false), ("b", x, false), false),
+        // Only the start of a name.
+        (("a", x, true), ("ab", x, true), false),
+        (("a", x, false), ("ab", x, false), false),
+        (("a", x, false), ("b", "https://x.com/ab", false), false),
+        (("a", x, false), ("b", x, true), false),
+        (("a", x, false), ("b", "https://y.com/a", false), false),
+        (("a", x, false), ("b", "https://x.com:80/a", false), false),
+    ];
+    for (one, two, overlap) in cases {
+        for (one, two) in [(one, two), (two, one)] {
+            let urls = [public_url(one.1, one.2), public_url(two.1, two.2)];
+            let result = Urls::new(&[(one.0, &urls[0]), (two.0, &urls[1])]);
+            assert_eq!(result.is_err(), overlap, "{one:?} {two:?}");
+            if let Err(err) = result {
+                let expected = format!("overlap with those of bucket `{}`", one.0);
+                assert!(err.to_string().contains(&expected), "{err}");
+            }
+        }
     }
 }
 
 #[test]
 fn invalid_public_urls() {
-    for public_url in [
+    for base in [
         "",
+        "/media",
+        "/media/my-bucket",
+        "https://media.example.com/moxyd",
+        "https://media.example.com/moxyd/a",
+        "https://media.example.com/a/moxyd",
         "/",
         "media",
         "//media.example.com",
@@ -1654,13 +1729,14 @@ fn invalid_public_urls() {
         "https://media.example.com/%61",
         "https://media.example.com/a b",
     ] {
-        let urls = Urls::new(&[("my-bucket", public_url)]);
-        assert!(is_invalid_config(urls), "{public_url:?}");
+        for with_moxyd in [true, false] {
+            let urls = Urls::new(&[("my-bucket", &public_url(base, with_moxyd))]);
+            assert!(is_invalid_config(urls), "{base:?}");
+        }
     }
-    let other = "https://other.example.com";
-    assert!(is_invalid_config(Urls::new(&[("Bad", BASE)])));
-    assert!(is_invalid_config(Urls::new(&[("a", BASE), ("a", other)])));
-    assert!(is_invalid_config(Urls::new(&[("a", BASE), ("b", BASE)])));
+    let (url, other) = (public_url(HOST, true), public_url("https://b.com", true));
+    assert!(is_invalid_config(Urls::new(&[("Bad", &url)])));
+    assert!(is_invalid_config(Urls::new(&[("a", &url), ("a", &other)])));
 }
 
 #[test]

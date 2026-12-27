@@ -148,7 +148,7 @@ let cookie = signer.read_token(
 )?;
 ```
 
-- `sign_url` signs `/<bucket>` and what follows. Domain and prefix are not signed.
+- `sign_url` signs `/<bucket>` and what follows. Everything before the bucket is not signed.
 - Mistakes fail here, not later in the proxy: an empty list of grants, an invalid name or value, a lifetime of 0.
 - `Signer` does not know the maximum lifetimes. They exist in one place, `max_lifetime` in the moxyd config, and only the proxy checks them. What is too long is rejected there with `InvalidLifetime`; the log names the issuer, the lifetime and the limit.
 - A read token must fit into a cookie. More than 3800 characters returns `TooLarge`. A normal user needs one or two grants. If the tenant values are UUIDs, 45 grants fit.
@@ -163,11 +163,20 @@ let cookie = signer.read_token(
 Checking and building URLs. This is the part under `moxyd_sdk` (section 6), backends do not call it directly. It needs no secret and no network.
 
 ```rust
+/// First segment of every path of objects in moxyd. The proxy uses it too.
+pub const ROOT: &str = "moxyd";
+
+/// `<base>/moxyd/<bucket>/…`, or without `/moxyd`.
+pub struct PublicUrl {
+    pub base: String,             // a full http(s) URL, can have a path
+    pub with_moxyd: bool,         // default: true
+}
+
 /// Buckets and their `public_url`, the same values as in the moxyd config.
 pub struct Urls;
 
 impl Urls {
-    pub fn new(buckets: &[(&str, &str)]) -> Result<Self>;
+    pub fn new(buckets: &[(&str, &PublicUrl)]) -> Result<Self>;
     /// Accepts a template or a URL of one object. `NotMoxyd` if it is anything else.
     pub fn parse(&self, url: &str) -> Result<ObjectUrl>;
     /// Builds the URL from an id, without asking anyone.
@@ -192,7 +201,7 @@ pub enum UrlName {
 }
 
 /// `/<bucket>/<scope>/<type>/<id>/<name>`, the part that belongs to moxyd.
-/// The proxy parses requests into it, after removing the prefix.
+/// The proxy parses requests into it, after removing `/moxyd`.
 pub struct ObjectPath {
     pub object: ObjectId,
     pub name: UrlName,
@@ -243,8 +252,10 @@ url.expect(&Expected {
 })?;                                                 // and to this user
 ```
 
-- `public_url` can also be only a path, such as `/media/my-bucket`, if moxyd has no `public_url`. Two buckets cannot have the same one.
-- `parse` compares scheme, host, port and path of `public_url` exactly, and a slash must follow. If several buckets match, the longest `public_url` wins. The rest must be a valid path of an object. A query, a fragment or percent-encoding is an error, so a signed URL cannot be stored by mistake.
+- This crate adds everything after `base`, and nobody else applies `with_moxyd`. Several buckets can have the same `PublicUrl`, usually all do. `base` is always a full `http(s)` URL: an empty one, or only a path such as `/media`, is an error.
+- `base` must not have a segment `moxyd`, that is most likely a mistake.
+- **No URL can belong to two buckets.** `Urls::new` fails if the beginning of the URLs of one bucket, up to the slash after its name, is also the beginning of those of another. This is only possible with different `PublicUrl`s, for example with `https://x.com` for `a` and `https://x.com/a` for `b`, both without `/moxyd`.
+- `parse` compares scheme, host, port and path exactly, up to the slash after the bucket. The rest must be a valid path of an object. A query, a fragment or percent-encoding is an error, so a signed URL cannot be stored by mistake.
 - **Always pass `scope` for input from a user.** Without it, a URL of another user is accepted, because it does belong to moxyd.
 - `Template` and `Variant` exist only for `images`.
 
@@ -344,8 +355,8 @@ The crate that a Rust backend uses. **The backend knows only its own terms: buck
 let moxyd = Moxyd::new(Config {
     key_id: "backend-1".into(),
     secret: Secret::from_base64(&env)?,
-    buckets: vec![Bucket { name: "my-bucket".into(), public_url: "https://media.example.com/my-bucket".into() }],
-    endpoint: Some("http://moxyd:8080/media".into()),   // only for `exists`: how the backend reaches moxyd
+    buckets: vec![Bucket { name: "my-bucket".into(), public_url: PublicUrl { base: "https://media.example.com".into(), with_moxyd: true } }],
+    endpoint: Some("http://moxyd:8080".into()),   // only for `exists`: how the backend reaches moxyd, without `/moxyd`
     cookie: Cookie { name: "moxyd_token".into(), domain: Some("example.com".into()) },
 })?;
 
@@ -438,7 +449,7 @@ testdata/
 - **Tampering:** any changed bit of a token or a URL is rejected, also in the version, the key id and the times; a token signed with the `url` key and the other way round; parameters repeated, missing or reordered.
 - **Time:** the first and last valid second; clock skew of 5 minutes; issued just before and just after midnight UTC; a URL step across midnight; tokens are not rounded.
 - **Variants:** one signature works for every name and format, but not for `_orig`, another object or `files`; adding or removing `for` breaks any signature; a request for a variant literally named `*` is rejected.
-- **URLs:** `parse` and `build` are inverse. Rejected: another host, scheme or port, `media.example.com.evil.com`, `user@host`, `public_url` without a slash after it (`/my-bucket2`), `..`, `//`, `%2e`, queries. Every field of `Expected` alone and together.
+- **URLs:** `parse` and `build` are inverse. Rejected: another host, scheme or port, `media.example.com.evil.com`, `user@host`, a longer name (`/moxyd2/`, `/my-bucket2/`), the bucket with the `public_url` of another one, `..`, `//`, `%2e`, queries. All of it with and without `with_moxyd`. Buckets whose URLs overlap are refused by `Urls::new`. Every field of `Expected` alone and together.
 - **Signed objects:** for one signature, every changed part of the path is rejected: bucket, tenant, value, type, id and name. The same for a tenant or a value that is missing or added. The signed text is compared with one that is written out.
 - **Config:** repeated key ids and secrets, empty rules; errors never contain a secret, also not one in the field of the id.
 - **Lifetime:** a correctly signed token with a lifetime above the maximum is rejected.

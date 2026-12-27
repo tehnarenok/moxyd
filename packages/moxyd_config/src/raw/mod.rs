@@ -90,14 +90,29 @@ pub struct Config {
 pub struct Server {
     #[serde(deserialize_with = "listen")]
     pub listen: Option<SocketAddr>,
-    pub prefix: Option<String>,
-    pub public_url: Option<String>,
+    pub public_url: Option<PublicUrl>,
     pub cookie: Option<String>,
     pub cors: Option<Cors>,
     #[serde(deserialize_with = "units::optional_duration")]
     pub response_idle_timeout: Option<Duration>,
     #[serde(deserialize_with = "units::optional_duration")]
     pub shutdown_timeout: Option<Duration>,
+}
+
+#[derive(Deserialize)]
+#[serde(
+    deny_unknown_fields,
+    expecting = "settings such as `base: https://media.example.com`"
+)]
+pub struct PublicUrl {
+    pub base: String,
+    /// The default belongs to the setting itself, it is not inherited.
+    #[serde(default = "with_moxyd")]
+    pub with_moxyd: bool,
+}
+
+fn with_moxyd() -> bool {
+    true
 }
 
 #[derive(Default, Deserialize)]
@@ -128,7 +143,7 @@ pub struct Cors {
 pub struct Bucket {
     pub storage: String,
     pub access: Option<Access>,
-    pub public_url: Option<String>,
+    pub public_url: Option<PublicUrl>,
     pub cdn: Option<Cdn>,
     #[serde(default, deserialize_with = "units::optional_duration")]
     pub max_age: Option<Duration>,
