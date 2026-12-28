@@ -2,22 +2,25 @@ use std::{
     io,
     ops::Range,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use bytes::Bytes;
 use futures::{Stream, StreamExt, TryStreamExt, future::ready, stream};
 use moxyd_types::{metric, metrics::millis};
 use opendal::{
-    EntryMode, ErrorKind, Metadata, Operator, Writer,
+    BufferStream, EntryMode, ErrorKind, Metadata, Operator, Writer,
     layers::{RetryEvent, RetryInterceptor, RetryLayer, TimeoutLayer},
     services::{Fs, S3},
 };
+use tokio::time::timeout;
 
-use super::read::StoredStream;
+use super::read::StoredBytes;
 use crate::{
     config::{BackendConfig, S3Config},
     constants::{
-        DEFAULT_REGION, FS_PART_SIZE, S3_IO_TIMEOUT, S3_PART_SIZE, S3_STAT_TIMEOUT, TMP_DIR,
+        DEFAULT_REGION, FS_PART_SIZE, S3_ANSWER_TIMEOUT, S3_IO_TIMEOUT, S3_PART_SIZE,
+        S3_STAT_TIMEOUT, TMP_DIR,
     },
     error::{BoxError, Error, Result},
     path::join_dir,
@@ -27,6 +30,11 @@ use crate::{
 #[derive(Clone)]
 pub struct Backend {
     operator: Operator,
+    /// S3 only: tries once, for a read that does not know the size yet. A repeated
+    /// request has to be pinned to the version of the first one, and OpenDAL
+    /// cannot do that.
+    once: Option<Operator>,
+    retries: Retries,
     /// Filesystem only: removes folders without retries. A folder that is not
     /// empty is expected there, but OpenDAL treats that error as temporary.
     dirs: Option<Operator>,
@@ -55,16 +63,15 @@ impl Backend {
             }
         };
         let (operator, exclusive) = operators.map_err(|err| fail(&err))?;
-        let retry = || {
-            RetryLayer::new()
-                .with_jitter()
-                .with_notify(Retries(name.into()))
-        };
+        let retries = Retries(name.into());
+        let retry = || RetryLayer::new().with_jitter().with_notify(retries.clone());
 
         Ok(Self {
             dirs: matches!(config, BackendConfig::Fs(_)).then(|| operator.clone()),
+            once: matches!(config, BackendConfig::S3(_)).then(|| operator.clone()),
             operator: operator.layer(retry()),
             exclusive: exclusive.layer(retry()),
+            retries: retries.clone(),
             part_size,
             prefix: normalize_prefix(prefix.as_deref().unwrap_or_default())
                 .ok_or_else(|| fail(&"invalid prefix"))?,
@@ -130,15 +137,70 @@ impl Backend {
         self.operator.stat(path).await.map_err(Error::backend)
     }
 
+    /// Opens the whole file with one request, which also tells its size and
+    /// version. `None` if the caller has to `stat` first: always on the filesystem,
+    /// where that costs nothing, and on S3 if this request fails.
+    pub async fn open_whole(&self, path: &str) -> Result<Option<(Metadata, StoredBytes)>> {
+        let Some(once) = &self.once else {
+            return Ok(None);
+        };
+        let open = async {
+            let mut stream = once.reader(path).await?.into_stream(..).await?;
+            let meta = stream.metadata().await?;
+            Ok((meta, stream))
+        };
+        let err = match timeout(S3_ANSWER_TIMEOUT, open).await {
+            Ok(Ok((meta, stream))) => {
+                let bytes = self.unbroken(path, meta.clone(), stored_bytes(stream));
+                return Ok(Some((meta, bytes)));
+            }
+            Ok(Err(err)) => Error::backend(err),
+            Err(err) => Error::Backend(err.into()),
+        };
+        if matches!(err, Error::NotFound) {
+            return Err(err);
+        }
+        self.retries.report(READ, 1, Duration::ZERO, &err);
+        Ok(None)
+    }
+
+    /// If the connection breaks, reads the rest with another request, but only of
+    /// the same version.
+    fn unbroken(&self, path: &str, meta: Metadata, bytes: StoredBytes) -> StoredBytes {
+        // Taken when it is used, because `open` repeats its requests itself.
+        let rest = Some((self.clone(), path.to_owned(), meta));
+        let read = move |(mut bytes, done, mut rest): (StoredBytes, u64, Option<_>)| async move {
+            loop {
+                let err = match bytes.try_next().await {
+                    Ok(Some(part)) => {
+                        let done = done + part.len() as u64;
+                        return Ok(Some((part, (bytes, done, rest))));
+                    }
+                    Ok(None) => return Ok(None),
+                    Err(err) if err.is_temporary() => err,
+                    Err(err) => return Err(err),
+                };
+                let Some((backend, path, meta)): Option<(Self, String, Metadata)> = rest.take()
+                else {
+                    return Err(err);
+                };
+                backend.retries.report(READ, 1, Duration::ZERO, &err);
+                let range = done..meta.content_length();
+                bytes = backend.open(&path, &meta, range).await?;
+            }
+        };
+        stream::try_unfold((bytes, 0, rest), read).boxed()
+    }
+
     /// Opens stored bytes, pinned to the version in `meta` where possible.
     pub async fn open(
         &self,
         path: &str,
         meta: &Metadata,
         range: Range<u64>,
-    ) -> Result<StoredStream> {
+    ) -> Result<StoredBytes> {
         if range.is_empty() {
-            return Ok(StoredStream::new(stream::empty().boxed()));
+            return Ok(stream::empty().boxed());
         }
 
         let mut reader = self.operator.reader_with(path);
@@ -153,10 +215,8 @@ impl Backend {
             .map_err(Error::backend)?
             .into_stream(range)
             .await
-            .map_err(Error::backend)?
-            .map_ok(|buffer| buffer.to_bytes())
-            .map_err(Error::backend);
-        Ok(StoredStream::new(stream.boxed()))
+            .map_err(Error::backend)?;
+        Ok(stored_bytes(stream))
     }
 
     /// Paths of all files below `dir`, one page or folder at a time. A missing
@@ -293,19 +353,42 @@ fn fs(root: &str) -> opendal::Result<(Operator, Operator)> {
     ))
 }
 
+fn stored_bytes(stream: BufferStream) -> StoredBytes {
+    stream
+        .map_ok(|buffer| buffer.to_bytes())
+        .map_err(Error::backend)
+        .boxed()
+}
+
+/// The name of the operation in OpenDAL.
+const READ: &str = "read";
+
 /// Tells about every repeated request. Holds the name of the storage.
+#[derive(Clone)]
 struct Retries(String);
 
 impl RetryInterceptor for Retries {
     fn intercept(&self, event: RetryEvent<'_>) {
-        let storage = self.0.as_str();
         let operation = event.op.into_static();
+        self.report(operation, event.attempt, event.retry_after, event.err);
+    }
+}
+
+impl Retries {
+    fn report(
+        &self,
+        operation: &'static str,
+        attempt: u32,
+        retry_after: Duration,
+        err: &(dyn std::error::Error + 'static),
+    ) {
+        let storage = self.0.as_str();
         tracing::warn!(
             storage,
             operation,
-            attempt = event.attempt,
-            retry_after_ms = millis(event.retry_after),
-            error = event.err as &dyn std::error::Error,
+            attempt,
+            retry_after_ms = millis(retry_after),
+            error = err,
             "the storage failed, trying again"
         );
         metric!(

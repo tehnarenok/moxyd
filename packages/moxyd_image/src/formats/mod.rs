@@ -127,12 +127,33 @@ pub struct Decoded {
     pub profile: Option<Vec<u8>>,
 }
 
+/// How a codec can share the work on one image between threads. The result is
+/// always the same.
+#[derive(Clone, Copy, Debug)]
+pub struct Parallel {
+    /// More than these would have nothing to do.
+    pub threads: usize,
+    /// What every thread but the first one adds to the memory.
+    pub memory: u64,
+}
+
+impl Parallel {
+    const NO: Self = Self {
+        threads: 1,
+        memory: 0,
+    };
+}
+
 pub trait Decoder: Sync {
     fn format(&self) -> SourceFormat;
     fn matches(&self, head: &[u8]) -> bool;
     /// Does not decode pixels.
     fn header(&self, data: &[u8]) -> Result<Header>;
-    fn decode(&self, data: &[u8]) -> Result<Decoded>;
+    fn parallel(&self, _data: &[u8]) -> Result<Parallel> {
+        Ok(Parallel::NO)
+    }
+    /// On at most `threads` threads, with the one of the caller.
+    fn decode(&self, data: &[u8], threads: usize) -> Result<Decoded>;
 }
 
 pub trait Encoder: Sync {
@@ -143,8 +164,12 @@ pub trait Encoder: Sync {
     fn memory(&self, shape: Shape, quality: Option<u8>) -> u64;
     /// Size of the result, for photos. Noise can need more.
     fn result(&self, shape: Shape, quality: Option<u8>) -> u64;
-    /// An image with alpha is passed only if `supports_alpha`.
-    fn encode(&self, image: &Image, quality: Option<u8>) -> Result<Vec<u8>>;
+    fn parallel(&self, _shape: Shape) -> Parallel {
+        Parallel::NO
+    }
+    /// An image with alpha is passed only if `supports_alpha`. On at most
+    /// `threads` threads, with the one of the caller.
+    fn encode(&self, image: &Image, quality: Option<u8>, threads: usize) -> Result<Vec<u8>>;
 }
 
 const DECODERS: [&dyn Decoder; 5] = [&jpeg::Jpeg, &png::Png, &gif::Gif, &webp::Webp, &heic::Heic];
@@ -235,7 +260,7 @@ mod tests {
     fn the_largest_sides_can_be_encoded() {
         let encode = |format, width, height| {
             let image = Image::zeroed(Shape::new(width, height, false));
-            encoder(format).encode(&image, None)
+            encoder(format).encode(&image, None, 1)
         };
 
         for format in OutputFormat::ALL {

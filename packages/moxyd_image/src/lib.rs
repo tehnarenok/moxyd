@@ -25,7 +25,7 @@ pub use processor::{
 pub mod internals {
     pub use crate::{
         config::Target,
-        formats::{Decoded, Decoder, Encoder, Header, decoder, encoder},
+        formats::{Decoded, Decoder, Encoder, Header, Parallel, decoder, encoder},
         image::{Image, Orientation, Shape},
         processor::pipeline::{FIXED_MEMORY, Pipeline, estimate, estimate_decoded},
         transform::{Flatten, Orient, Pad, Resize, ToSrgb, Transform},

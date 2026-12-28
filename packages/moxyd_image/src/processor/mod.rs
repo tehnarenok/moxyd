@@ -1,4 +1,5 @@
 pub mod pipeline;
+mod threads;
 mod worker;
 
 use std::{
@@ -28,6 +29,7 @@ use tracing::{Instrument, Span, debug, field::Empty, info_span};
 pub use self::pipeline::{fingerprint, plan};
 use self::{
     pipeline::{FIXED_MEMORY, Pipeline, estimate, estimate_decoded, estimate_source, shape},
+    threads::Threads,
     worker::Workers,
 };
 use crate::{
@@ -108,7 +110,8 @@ struct Inner {
     /// Gate 2, one permit per `MEMORY_UNIT`. Tokio's semaphore is fair, so a
     /// large image is not overtaken forever.
     memory: Arc<Semaphore>,
-    /// Gate 3, one permit per thread. Whoever has one finds a free thread.
+    /// Gate 3, one permit per thread. Whoever has one finds a free thread. A job
+    /// can borrow more of them, see `Threads`.
     jobs: Arc<Semaphore>,
     workers: Workers,
 }
@@ -212,6 +215,12 @@ impl ImageProcessor {
         if limits.job_memory() > limits.max_memory {
             return Err(Error::config(
                 "`max_job_memory` must not be above `max_memory`",
+            ));
+        }
+        count("max_job_threads", limits.job_threads())?;
+        if limits.job_threads() > max_jobs {
+            return Err(Error::config(
+                "`max_job_threads` must not be above `max_jobs`",
             ));
         }
         if limits.job_memory() <= FIXED_MEMORY {
@@ -384,6 +393,11 @@ impl ImageProcessor {
             indices,
             pipelines,
             results,
+            threads: Threads {
+                limit: self.inner.limits.job_threads(),
+                jobs: self.inner.jobs.clone(),
+                memory: self.inner.memory.clone(),
+            },
         };
         self.inner.workers.send(move || {
             let mut permits = permits;
@@ -558,6 +572,7 @@ struct Work {
     pipelines: Vec<Pipeline>,
     /// Closed when the caller is gone.
     results: mpsc::UnboundedSender<Result<ProcessedImage>>,
+    threads: Threads,
 }
 
 impl Work {
@@ -568,6 +583,7 @@ impl Work {
             indices,
             pipelines,
             results,
+            threads,
         } = self;
         if results.is_closed() {
             return;
@@ -575,7 +591,8 @@ impl Work {
 
         let format = decoder.format().name();
         let begin = Instant::now();
-        let source = info_span!("decode", format).in_scope(|| guard(|| prepare(decoder, &data)));
+        let source = info_span!("decode", format, threads = Empty)
+            .in_scope(|| guard(|| prepare(decoder, &data, &threads)));
         let duration_ms = millis(begin.elapsed());
         debug!(format, duration_ms, "decoded an image");
         metric!(histogram.moxyd.image.decode_ms = duration_ms, format);
@@ -631,7 +648,7 @@ impl Work {
                 continue;
             };
 
-            let result = encode(pipeline, image).and_then(|mut bytes| {
+            let result = encode(pipeline, image, &threads).and_then(|mut bytes| {
                 bytes.shrink_to_fit();
                 let size = bytes.len() as u64;
                 let (width, height) = image.shape().size();
@@ -662,7 +679,7 @@ impl Work {
 }
 
 /// With a span and a metric.
-fn encode(pipeline: &Pipeline, image: &Image) -> Result<Vec<u8>> {
+fn encode(pipeline: &Pipeline, image: &Image, threads: &Threads) -> Result<Vec<u8>> {
     let format = pipeline.format().name();
     let (width, height) = image.shape().size();
     let span = info_span!(
@@ -670,11 +687,15 @@ fn encode(pipeline: &Pipeline, image: &Image) -> Result<Vec<u8>> {
         format,
         width = i64::from(width),
         height = i64::from(height),
+        threads = Empty,
         size = Empty,
     )
     .entered();
     let begin = Instant::now();
-    let result = guard(|| pipeline.encode(image));
+    let result = guard(|| {
+        let threads = threads.borrow(pipeline.parallel(image));
+        pipeline.encode(image, threads.count())
+    });
 
     let duration_ms = millis(begin.elapsed());
     let size = result.as_ref().ok().map(|bytes| bytes.len() as i64);
@@ -685,8 +706,11 @@ fn encode(pipeline: &Pipeline, image: &Image) -> Result<Vec<u8>> {
 }
 
 /// The steps that all outputs share.
-fn prepare(decoder: &dyn Decoder, data: &[u8]) -> Result<Image> {
-    let decoded = decoder.decode(data)?;
+fn prepare(decoder: &dyn Decoder, data: &[u8], threads: &Threads) -> Result<Image> {
+    let decoded = {
+        let threads = threads.borrow(decoder.parallel(data)?);
+        decoder.decode(data, threads.count())?
+    };
     let image = Orient(decoded.orientation).apply(Cow::Owned(decoded.image))?;
     let mut image = ToSrgb(decoded.profile).apply(image)?.into_owned();
     // Many files have an alpha channel that they do not use. Encoding it would

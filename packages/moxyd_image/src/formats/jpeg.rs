@@ -57,7 +57,7 @@ impl Decoder for Jpeg {
         })
     }
 
-    fn decode(&self, data: &[u8]) -> Result<Decoded> {
+    fn decode(&self, data: &[u8], _threads: usize) -> Result<Decoded> {
         // The decoder fills what is missing with gray.
         if !is_complete(data) {
             return Err(Error::invalid("the JPEG is truncated"));
@@ -99,7 +99,7 @@ impl Encoder for Jpeg {
         memory(shape.pixels(), bytes)
     }
 
-    fn encode(&self, image: &Image, quality: Option<u8>) -> Result<Vec<u8>> {
+    fn encode(&self, image: &Image, quality: Option<u8>, _threads: usize) -> Result<Vec<u8>> {
         let quality = quality.unwrap_or(DEFAULT_QUALITY);
         let (width, height) = image.shape().size();
         let mut out = Vec::new();

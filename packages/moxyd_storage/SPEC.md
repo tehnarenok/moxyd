@@ -143,6 +143,8 @@ pub struct ReadObject {
 
 - The range is clamped to the size. A start at or beyond the end returns `RangeNotSatisfiable`, except for a full read of an empty file.
 - The first chunk is decrypted before `read` returns. A missing file, unknown key or damaged start is therefore an ordinary error, not a broken stream.
+- **On S3 a whole file takes one request.** The answer to `GET` already has the size and the version (`ETag`), so nothing is asked before. A range takes a `HEAD` first, because what to fetch of an encrypted file depends on its size. The filesystem always asks first, it costs nothing there.
+- If this one request fails, or its answer does not start within 5 seconds, the read goes on with `HEAD` and the usual attempts. If the connection breaks later, only the rest is requested, with `If-Match`: two versions of a file are never put together. The repeated requests of OpenDAL cannot do this, because they do not know the version of the first answer.
 - If the file is replaced before the first chunk is decrypted, the read starts over, up to 3 attempts in total. S3 reports a replaced file itself through `If-Match`. On a filesystem it looks like `Corrupted`, so the size and modification time are compared again before that error is returned.
 - Damage found later is an error inside `body`. The HTTP response has already started, so the caller must drop the connection rather than end it normally.
 
@@ -230,7 +232,7 @@ pub struct BucketConfig {
 **Backends**
 
 - **S3**: `region` is optional, `us-east-1` by default. AWS environment variables and profiles are ignored: only the config decides where data goes.
-- **S3**: requests have a time limit per attempt, with up to 4 attempts: 10 seconds for `stat`, 60 seconds for any other call. A silent server fails a read after about 45 seconds and a write after about 4 minutes.
+- **S3**: requests have a time limit per attempt, with up to 4 attempts: 10 seconds for `stat`, 60 seconds for any other call. A silent server fails a read after about 55 seconds, always less than 60, and a write after about 4 minutes.
 - **S3**: multipart upload with 5 MiB parts, the smallest that S3 allows, because every write holds one in memory. A file can have up to about 48 GiB. If a write is cancelled rather than failed, for example because the client disconnected, an incomplete multipart upload may remain. A bucket lifecycle rule must clean these up.
 - **Filesystem**: the root folder must exist and its path must be valid UTF-8. It is never created, so that a typo or a disk that is not mounted stops startup.
 - **Filesystem**: objects are always written with `atomic_write_dir` set to `moxyd_tmp` inside the storage root, so it is on the same volume. Cancelled writes may leave temporary files there; `gc` removes them.
@@ -269,6 +271,7 @@ When a file is read, a wrong master key under a known id cannot be told apart fr
 - **Wrong key:** another key under the same id, a new id, a storage from before there were such files, many starts at once with the same and with different keys, an unfinished file. `check` never writes.
 - **Used tokens:** 50 at once have one winner, files without a valid id, another bucket of the same storage.
 - **File replaced during a read:** the read starts over and returns the new version.
+- **Requests to S3** (`tests/requests.rs`), with a server that can fail: one `GET` for a whole file and for a missing one; a range asks for the size first; after a broken connection only the rest is requested, and not if the file is another one by then; a failed request is repeated.
 - **Objects:** all of a bucket or a tenant, without unfinished uploads and foreign files.
 - **Delete:** all parts are gone, a repeat succeeds, neighbouring objects are untouched.
 - The same suite runs against the filesystem and an S3-compatible server.

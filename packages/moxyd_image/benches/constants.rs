@@ -66,7 +66,7 @@ fn main() {
 fn decode(name: &str, data: &[u8]) {
     let decoder = decoder(data).unwrap();
     let header = decoder.header(data).unwrap();
-    let (decoded, peak) = measure(|| decoder.decode(data).unwrap());
+    let (decoded, peak) = measure(|| decoder.decode(data, 1).unwrap());
     let codec = format!("{:?} decode", decoder.format()).to_lowercase();
     print(&codec, name, decoded.image.shape(), header.memory, peak, "");
 }
@@ -89,7 +89,7 @@ fn encode_all(name: &str, image: &Image) {
 fn encode(name: &str, image: &Image, format: OutputFormat, quality: Option<u8>) {
     let encoder = encoder(format);
     let shape = image.shape();
-    let (encoded, peak) = measure(|| encoder.encode(image, quality).unwrap());
+    let (encoded, peak) = measure(|| encoder.encode(image, quality, 1).unwrap());
 
     let quality_name = quality.map(|quality| format!(" {quality}"));
     let codec = format!("{format:?} encode{}", quality_name.unwrap_or_default()).to_lowercase();
@@ -99,7 +99,11 @@ fn encode(name: &str, image: &Image, format: OutputFormat, quality: Option<u8>) 
         encoded.len() as f64 / shape.pixels() as f64,
         psnr(
             image,
-            &decoder(&encoded).unwrap().decode(&encoded).unwrap().image
+            &decoder(&encoded)
+                .unwrap()
+                .decode(&encoded, 1)
+                .unwrap()
+                .image
         ),
     );
     let estimate = encoder.memory(shape, quality);

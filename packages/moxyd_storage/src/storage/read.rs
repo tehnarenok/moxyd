@@ -62,9 +62,12 @@ impl Requested {
         }
     }
 
+    fn is_whole(self) -> bool {
+        self.start == 0 && self.end.is_none()
+    }
+
     fn clamp(self, size: u64) -> Result<Range<u64>> {
-        let full = self.start == 0 && self.end.is_none();
-        if self.start >= size && !full {
+        if self.start >= size && !self.is_whole() {
             return Err(Error::RangeNotSatisfiable { size });
         }
 
@@ -112,18 +115,29 @@ pub async fn read(
     requested: Requested,
 ) -> Result<ReadObject> {
     let path = key.path(&bucket.backend.prefix);
+    let whole = match requested.is_whole() {
+        true => bucket.backend.open_whole(&path).await?,
+        // What to fetch depends on the size.
+        false => None,
+    };
+    let (meta, whole) = match whole {
+        Some((meta, bytes)) => (meta, Some(bytes)),
+        None => (bucket.backend.stat(&path).await?, None),
+    };
     let file = StoredFile {
         backend: &bucket.backend,
-        meta: bucket.backend.stat(&path).await?,
+        meta,
         path,
     };
 
-    read_file(file, bucket, keys, key, requested).await
+    read_file(file, whole, bucket, keys, key, requested).await
 }
 
-/// Starts over if the file was replaced after `file.meta` was taken.
+/// Starts over if the file was replaced after `file.meta` was taken. `whole` are
+/// the bytes of this version, if they are already on their way.
 async fn read_file(
     mut file: StoredFile<'_>,
+    mut whole: Option<StoredBytes>,
     bucket: &Bucket,
     keys: &Keyring,
     key: &ObjectKey,
@@ -131,7 +145,7 @@ async fn read_file(
 ) -> Result<ReadObject> {
     let mut attempt = 1;
     loop {
-        let err = match read_version(&file, bucket, keys, key, requested).await {
+        let err = match read_version(&file, whole.take(), bucket, keys, key, requested).await {
             Err(err) if attempt < READ_ATTEMPTS => err,
             result => return result,
         };
@@ -161,6 +175,7 @@ fn is_same_version(a: &Metadata, b: &Metadata) -> bool {
 
 async fn read_version(
     file: &StoredFile<'_>,
+    whole: Option<StoredBytes>,
     bucket: &Bucket,
     keys: &Keyring,
     key: &ObjectKey,
@@ -172,7 +187,7 @@ async fn read_version(
     // bucket is set to, so that the usual case needs no extra round trip.
     let assumed = bucket.encryption;
     let plan = Plan::new(assumed, stored_size, requested);
-    let (header, body) = file.open_with_header(plan.as_ref().ok()).await?;
+    let (header, body) = file.open_with_header(whole, plan.as_ref().ok()).await?;
 
     let encrypted = header.starts_with(MAGIC);
     if bucket.encryption && !encrypted && !bucket.allow_plaintext {
@@ -227,21 +242,34 @@ struct StoredFile<'a> {
 
 impl StoredFile<'_> {
     async fn open(&self, range: Range<u64>) -> Result<StoredStream> {
-        self.backend.open(&self.path, &self.meta, range).await
+        let bytes = self.backend.open(&self.path, &self.meta, range).await?;
+        Ok(StoredStream::new(bytes))
+    }
+
+    /// `whole`, or else the start of the file.
+    async fn open_start(&self, whole: Option<StoredBytes>, end: u64) -> Result<StoredStream> {
+        match whole {
+            Some(bytes) => Ok(StoredStream::new(bytes)),
+            None => self.open(0..end).await,
+        }
     }
 
     /// Returns the first bytes of the file and, if there is a plan, a stream
     /// that starts at `plan.stored`.
-    async fn open_with_header(&self, plan: Option<&Plan>) -> Result<(Bytes, Option<StoredStream>)> {
+    async fn open_with_header(
+        &self,
+        whole: Option<StoredBytes>,
+        plan: Option<&Plan>,
+    ) -> Result<(Bytes, Option<StoredStream>)> {
         let header_end = self.meta.content_length().min(HEADER_LEN as u64);
-        let header = async {
-            let mut stream = self.open(0..header_end).await?;
+        let header = async |whole| {
+            let mut stream = self.open_start(whole, header_end).await?;
             stream.fill(header_end as usize).await?;
-            Ok(stream.buf.freeze())
+            Ok(stream.buf.split_to(header_end as usize).freeze())
         };
 
         let Some(plan) = plan else {
-            return Ok((header.await?, None));
+            return Ok((header(whole).await?, None));
         };
         let Range { start, end } = plan.stored;
 
@@ -252,12 +280,12 @@ impl StoredFile<'_> {
                 stream.fill(usize::from(start < end)).await?;
                 Ok(stream)
             };
-            let (header, body) = try_join(header, body).await?;
+            let (header, body) = try_join(header(None), body).await?;
             return Ok((header, Some(body)));
         }
 
         // Close enough to the header to take both in one request.
-        let mut body = self.open(0..end.max(header_end)).await?;
+        let mut body = self.open_start(whole, end.max(header_end)).await?;
         body.fill(header_end as usize).await?;
         let header = Bytes::copy_from_slice(&body.buf[..header_end as usize]);
         body.buf.advance(start as usize);
@@ -265,14 +293,17 @@ impl StoredFile<'_> {
     }
 }
 
-/// Raw bytes as stored, with a buffer to assemble chunks.
-pub struct StoredStream {
-    inner: BoxStream<'static, Result<Bytes>>,
+/// Raw bytes as stored.
+pub type StoredBytes = BoxStream<'static, Result<Bytes>>;
+
+/// With a buffer to assemble chunks.
+struct StoredStream {
+    inner: StoredBytes,
     buf: BytesMut,
 }
 
 impl StoredStream {
-    pub fn new(inner: BoxStream<'static, Result<Bytes>>) -> Self {
+    fn new(inner: StoredBytes) -> Self {
         Self {
             inner,
             buf: BytesMut::new(),
@@ -432,10 +463,10 @@ mod tests {
         let keys = &storage.inner.keys;
         let requested = Requested::new(70_000..90_000);
 
-        let first = read_version(&file, bucket, keys, &key, requested).await;
+        let first = read_version(&file, None, bucket, keys, &key, requested).await;
         assert!(matches!(first, Err(Error::Corrupted(_))));
 
-        let object = read_file(file, bucket, keys, &key, requested)
+        let object = read_file(file, None, bucket, keys, &key, requested)
             .await
             .unwrap();
         assert_eq!(object.size, 200_000);

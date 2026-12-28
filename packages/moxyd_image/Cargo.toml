@@ -27,9 +27,9 @@ image = { version = "=0.25.10", default-features = false, features = ["gif", "jp
 # The version that `image` uses.
 moxcms = "=0.8.2"
 oxideav-webp = { version = "=0.4.0", default-features = false }
-# Without `std` it cannot start threads. With it, a HEIC that is not made of
-# tiles is decoded on every core, whatever `set_num_threads` says.
-zune-heic = { version = "=0.5.3", default-features = false }
+# `std` is needed for threads. A HEIC that is not made of tiles is then decoded on
+# every core, whatever `set_num_threads` says.
+zune-heic = { version = "=0.5.3", default-features = false, features = ["std"] }
 # Not used directly, only pinned: the codecs behind `image` and `oxideav-webp`.
 image-webp = { version = "=0.2.5", default-features = false }
 oxideav-vp8 = { version = "=0.2.11", default-features = false }

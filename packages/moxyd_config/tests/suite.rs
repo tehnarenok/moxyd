@@ -205,6 +205,7 @@ fn full_example() {
         core.image_limits,
         Limits {
             max_jobs: 4,
+            max_job_threads: Some(2),
             max_memory: 1 << 30,
             max_job_memory: Some(512 << 20),
             max_queue: 16,

@@ -70,7 +70,8 @@ issuers:
         ops: [read, read_url, write]
 
 image_processing:                # shared by all buckets
-  max_jobs: 4                    # default: CPU cores - 1, at least 1
+  max_jobs: 4                    # threads for images. Default: CPU cores - 1, at least 1
+  max_job_threads: 2             # of one image, if they are free. Default: half of max_jobs
   max_memory: 1GiB
   max_job_memory: 512MiB         # default: half of max_memory
   max_queue: 16

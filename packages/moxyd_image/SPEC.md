@@ -200,7 +200,8 @@ pub struct ProcessedImage {
 
 ```yaml
 image_processing:
-  max_jobs: 4            # images processed at once, default: CPU cores - 1, at least 1
+  max_jobs: 4            # threads for images, so also images at once, default: CPU cores - 1, at least 1
+  max_job_threads: 2     # threads of one image, if they are free, default: half of max_jobs, rounded up
   max_memory: 1GiB       # estimated memory of these images
   max_job_memory: 512MiB # estimated memory of one image, default: half of max_memory
   max_queue: 16          # images admitted at once, running or waiting
@@ -304,7 +305,12 @@ Decoding, resizing and encoding never run on Tokio threads, neither on its worke
 
 - `ImageProcessor` owns `max_jobs` dedicated threads named `moxyd-image-N`. They take jobs from the queue, so they are gate 3.
 - They run with lowered priority (nice 10 on Linux, a lower QoS class on macOS), so that the web server gets the CPU first. If the priority cannot be set, a warning is logged and work continues.
-- Codecs must not start threads of their own, otherwise `max_jobs` means nothing. `zune-heic` and `oxideav-webp` are set to one thread; `rayon` features stay off.
+- **One image can use more than one thread**, up to `max_job_threads`. The tiles of a HEIC and the rows of a WebP are made at the same time. The other steps take little time or cannot be divided, and stay on one thread.
+  - The job borrows the other threads from gate 3, together with the memory that they need, before decoding and before each output, and returns them right after it. It takes only what is free now and never waits. So all images together never use more than `max_jobs` threads, and when many images wait, each of them gets one.
+  - The result is the same for every number of threads, so the pipeline version does not depend on it.
+  - With `max_jobs: 1`, which is the default for one or two cores, nothing can be borrowed.
+- Codecs get the number of threads and must not start more, otherwise `max_jobs` means nothing; `rayon` features stay off. **One exception:** `zune-heic` decodes a HEIC without tiles on all cores if the file allows it, and has no setting for that. Phones save tiles, so it concerns files from programs such as ImageMagick.
+- Borrowed threads are started by the codec. On Linux they have the same low priority, on macOS the normal one.
 - The thread catches a codec panic and takes the next job.
 - Dropping the last `ImageProcessor` lets running jobs finish and stops the threads.
 
@@ -339,10 +345,11 @@ The blocking pool is avoided because it has no priorities and is shared with fil
 - **Damaged files:** truncated and random data for every format return errors, never a panic or a hang.
 - **Metadata:** no EXIF, GPS or ICC in any output.
 - **Memory:** see section 9.
-- **Limits:** with parallel jobs the limits hold; only the dedicated threads do image work; permits are released after success, error, panic and cancellation; `Busy` for a full queue and for the timeout.
+- **Limits:** with parallel jobs the limits hold; a job borrows only free threads, and not more than `max_job_threads`; permits are released after success, error, panic and cancellation; `Busy` for a full queue and for the timeout.
 - **Too large outputs:** a small and a heavy one with a low `max_job_memory`: the small one is made, the heavy one gets `TooLarge`. Outputs that fit alone but not together: the heaviest is left out, whatever their order. Nothing fits: the job fails without decoding.
 - **`fits`** agrees with `process` for one output, for every format, with and without transparency, just below and just above the limit.
 - **Fingerprint:** fixed expected values. Any changed setting changes it.
+- **Threads:** the same bytes with 1, 2 and 8 threads, for HEIC and for WebP with and without transparency.
 - **Real photos:** everything in `testdata/` (section 9) goes through every output format.
 
 ## 8. Structure
@@ -357,6 +364,7 @@ src/
   processor/
     mod.rs           ImageProcessor: queue, memory gate, result streams
     worker.rs        threads, priority, panics
+    threads.rs       more threads for one image
     pipeline.rs      Output -> list of transforms, plan, fingerprint
   formats/
     mod.rs           Decoder and Encoder traits, list of formats, detect
@@ -387,7 +395,13 @@ trait Decoder: Sync {
     fn matches(&self, head: &[u8]) -> bool;
     /// Does not decode pixels.
     fn header(&self, data: &[u8]) -> Result<Header>;
-    fn decode(&self, data: &[u8]) -> Result<Decoded>;
+    fn parallel(&self, data: &[u8]) -> Result<Parallel>;
+    fn decode(&self, data: &[u8], threads: usize) -> Result<Decoded>;
+}
+
+struct Parallel {
+    threads: usize,               // more would have nothing to do. 1: cannot be divided
+    memory: u64,                  // what every other thread adds
 }
 
 struct Header {
@@ -410,7 +424,8 @@ trait Encoder: Sync {
     fn memory(&self, shape: Shape, quality: Option<u8>) -> u64;
     /// Size of the result.
     fn result(&self, shape: Shape, quality: Option<u8>) -> u64;
-    fn encode(&self, image: &Image, quality: Option<u8>) -> Result<Vec<u8>>;
+    fn parallel(&self, shape: Shape) -> Parallel;
+    fn encode(&self, image: &Image, quality: Option<u8>, threads: usize) -> Result<Vec<u8>>;
 }
 ```
 
@@ -491,6 +506,7 @@ Uses `divan`. Reports time and megapixels per second for:
 - decoding, for every input format;
 - every transform: `Orient` by 90 degrees, `ToSrgb`, `Resize` 12 MP → 1600 and → 512, `Pad`, `Flatten`;
 - encoding, for every output format and size;
+- decoding HEIC and encoding WebP on 1, 2, 4 and 8 threads;
 - whole jobs through `ImageProcessor`: one preview, a set of four variants, full-size `optimized`;
 - the same jobs in parallel, with `max_jobs` of 1, 2 and all cores.
 
@@ -517,7 +533,8 @@ The allocator sees only Rust memory. If a C library is ever used, its memory has
 `tests/memory.rs` is a separate binary with one test, so that nothing else allocates at the same time. For every codec and for whole jobs, on the photos from `testdata/` at 1600×1200 and 12 MP:
 
 - the real peak must not exceed the estimate;
-- the estimate must not exceed 1.5 times the real peak, otherwise the limit wastes memory.
+- the estimate must not exceed 1.5 times the real peak, otherwise the limit wastes memory;
+- on two threads the peak must not exceed the estimate with the memory of the second one.
 
 For `noise` the peak must stay within 4 times the estimate.
 

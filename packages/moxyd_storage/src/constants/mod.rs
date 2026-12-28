@@ -27,6 +27,10 @@ pub const DEFAULT_REGION: &str = "us-east-1";
 
 /// Limit of one S3 `stat`, per attempt.
 pub const S3_STAT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the first request of a read may take until the answer starts. Short,
+/// because the attempts with `stat` come after it, and together they have to stay
+/// below the usual limits of a reverse proxy.
+pub const S3_ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
 /// Limit of any other S3 call, per attempt. Long enough for one part on a slow
 /// link.
 pub const S3_IO_TIMEOUT: Duration = Duration::from_secs(60);

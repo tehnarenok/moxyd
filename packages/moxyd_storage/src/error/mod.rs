@@ -69,11 +69,19 @@ impl Error {
 
     /// The file no longer matches the version a read was pinned to.
     pub(crate) fn is_version_mismatch(&self) -> bool {
+        self.opendal()
+            .is_some_and(|err| err.kind() == ErrorKind::ConditionNotMatch)
+    }
+
+    /// The same call can succeed later.
+    pub(crate) fn is_temporary(&self) -> bool {
+        self.opendal().is_some_and(opendal::Error::is_temporary)
+    }
+
+    fn opendal(&self) -> Option<&opendal::Error> {
         match self {
-            Self::Backend(err) => err
-                .downcast_ref::<opendal::Error>()
-                .is_some_and(|err| err.kind() == ErrorKind::ConditionNotMatch),
-            _ => false,
+            Self::Backend(err) => err.downcast_ref(),
+            _ => None,
         }
     }
 }

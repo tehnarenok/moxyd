@@ -37,7 +37,7 @@ impl Decoder for Gif {
         })
     }
 
-    fn decode(&self, data: &[u8]) -> Result<Decoded> {
+    fn decode(&self, data: &[u8], _threads: usize) -> Result<Decoded> {
         let max_memory = self.header(data)?.memory;
         let decoder = GifDecoder::new(Cursor::new(data)).map_err(decode_error)?;
         common::decode(decoder, max_memory)

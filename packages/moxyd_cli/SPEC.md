@@ -331,6 +331,7 @@ GET
 - `make variant` belongs to the first request that needs the variant, or to the upload if there was too much to do. It goes on if the client goes away. **All requests that wait for it have a link to it** in `wait for variant`, because they can be in other traces.
 - `upload` also goes on without the client, after the last byte.
 - `storage read` ends with the first bytes. The rest is read while it is sent, as fast as the client is. `storage write` of a file lasts as long as the client sends.
+- `decode` and `encode` have the field `threads`: how many of them the image got, see `image_processing.max_job_threads`.
 - All are at `info`, so they are exported by default.
 
 ### Metrics

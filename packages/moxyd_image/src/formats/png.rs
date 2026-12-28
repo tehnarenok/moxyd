@@ -59,7 +59,7 @@ impl Decoder for Png {
         })
     }
 
-    fn decode(&self, data: &[u8]) -> Result<Decoded> {
+    fn decode(&self, data: &[u8], _threads: usize) -> Result<Decoded> {
         common::decode(open(data)?, u64::MAX)
     }
 }
@@ -87,7 +87,7 @@ impl Encoder for Png {
         shape.bytes()
     }
 
-    fn encode(&self, image: &Image, _quality: Option<u8>) -> Result<Vec<u8>> {
+    fn encode(&self, image: &Image, _quality: Option<u8>, _threads: usize) -> Result<Vec<u8>> {
         let (width, height) = image.shape().size();
         let color = match image.shape().alpha {
             true => ExtendedColorType::Rgba8,

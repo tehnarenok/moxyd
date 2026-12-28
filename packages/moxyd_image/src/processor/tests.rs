@@ -10,7 +10,7 @@ use tokio::time::Instant;
 
 use super::*;
 use crate::{
-    formats::{Decoded, Header, SourceFormat},
+    formats::{Decoded, Header, Parallel, SourceFormat},
     image::{Orientation, Shape},
 };
 
@@ -19,6 +19,7 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 fn processor(max_jobs: usize, max_memory: u64, max_queue: usize) -> ImageProcessor {
     ImageProcessor::new(Limits {
         max_jobs,
+        max_job_threads: None,
         max_memory,
         max_job_memory: None,
         max_queue,
@@ -62,7 +63,7 @@ impl<F: Fn() + Send + Sync> Decoder for Fake<F> {
         })
     }
 
-    fn decode(&self, _data: &[u8]) -> Result<Decoded> {
+    fn decode(&self, _data: &[u8], _threads: usize) -> Result<Decoded> {
         (self.during)();
         Ok(Decoded {
             image: Image::zeroed(Shape::new(4, 4, false)),
@@ -110,6 +111,15 @@ async fn process(
             100,
         )
         .await
+}
+
+/// `count` that are always free.
+fn threads(count: usize) -> Threads {
+    Threads {
+        limit: count,
+        jobs: Arc::new(Semaphore::new(count - 1)),
+        memory: Arc::new(Semaphore::new(Semaphore::MAX_PERMITS)),
+    }
 }
 
 /// Remembers what a job needs after decoding.
@@ -301,6 +311,7 @@ async fn one_failed_output_does_not_stop_the_others() {
         indices: vec![1, 2, 4],
         pipelines,
         results,
+        threads: threads(1),
     };
     work.run(oneshot::channel().0, &mut Needed(0));
 
@@ -324,6 +335,15 @@ fn rejects_unusable_limits() {
     for limits in [
         Limits {
             max_jobs: 0,
+            ..Limits::default()
+        },
+        Limits {
+            max_job_threads: Some(0),
+            ..Limits::default()
+        },
+        Limits {
+            max_jobs: 2,
+            max_job_threads: Some(3),
             ..Limits::default()
         },
         Limits {
@@ -422,7 +442,7 @@ fn opaque_images_need_less_after_decoding() {
             unreachable!()
         }
 
-        fn decode(&self, _data: &[u8]) -> Result<Decoded> {
+        fn decode(&self, _data: &[u8], _threads: usize) -> Result<Decoded> {
             let mut image = Image::zeroed(Shape::new(400, 300, true));
             image.data_mut().fill(self.0);
             Ok(Decoded {
@@ -443,6 +463,7 @@ fn opaque_images_need_less_after_decoding() {
             indices: vec![0],
             pipelines: vec![Pipeline::new(&output(OutputFormat::Webp, None)).unwrap()],
             results,
+            threads: threads(1),
         };
         let mut needed = Needed(0);
         work.run(oneshot::channel().0, &mut needed);
@@ -571,4 +592,53 @@ async fn a_result_above_the_estimate_takes_free_memory_or_fails() {
     assert_eq!(free(&processor).1, total - (10 << 10));
     drop(large);
     assert_eq!(free(&processor).1, total);
+}
+
+#[tokio::test]
+async fn a_job_borrows_only_what_is_free() {
+    let processor = ImageProcessor::new(Limits {
+        max_jobs: 6,
+        max_job_threads: Some(4),
+        max_memory: 64 << 20,
+        ..Limits::default()
+    })
+    .unwrap();
+    let inner = &processor.inner;
+    let threads = Threads {
+        limit: inner.limits.job_threads(),
+        jobs: inner.jobs.clone(),
+        memory: inner.memory.clone(),
+    };
+    let work = |threads, memory| Parallel { threads, memory };
+    let own = inner.jobs.clone().try_acquire_owned().unwrap();
+    let before = free(&processor);
+
+    // Not more than there is work for.
+    assert_eq!(threads.borrow(work(1, 1 << 20)).count(), 1);
+    assert_eq!(threads.borrow(work(2, 1 << 20)).count(), 2);
+    assert_eq!(free(&processor), before);
+
+    let first = threads.borrow(work(100, 1 << 20));
+    assert_eq!(first.count(), 4);
+    assert_eq!(free(&processor), (before.0, before.1 - (3 << 10), 2));
+    // The rest, and then nothing.
+    let second = threads.borrow(work(100, 0));
+    assert_eq!((second.count(), free(&processor).2), (3, 0));
+    assert_eq!(threads.borrow(work(100, 0)).count(), 1);
+    drop((first, second));
+    assert_eq!(free(&processor), before);
+
+    // Memory for one more.
+    assert_eq!(threads.borrow(work(100, 40 << 20)).count(), 2);
+    // More than fits into the number of permits.
+    assert_eq!(threads.borrow(work(100, u64::MAX)).count(), 1);
+    assert_eq!(free(&processor), before);
+
+    // Whoever waits gets a thread first.
+    let all = inner.jobs.clone().try_acquire_many_owned(5).unwrap();
+    let mut waiting = Box::pin(inner.jobs.clone().acquire_owned());
+    assert!(futures::poll!(&mut waiting).is_pending());
+    drop(own);
+    assert_eq!(threads.borrow(work(100, 0)).count(), 1);
+    drop((waiting.await.unwrap(), all));
 }

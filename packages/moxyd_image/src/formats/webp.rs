@@ -4,7 +4,7 @@ use image::codecs::webp::WebPDecoder;
 use oxideav_webp::EncodeOptions;
 
 use super::{
-    Decoded, Decoder, Encoder, Header, OutputFormat, SourceFormat,
+    Decoded, Decoder, Encoder, Header, OutputFormat, Parallel, SourceFormat,
     common::{self, decode_error},
     memory,
 };
@@ -59,7 +59,7 @@ impl Decoder for Webp {
         })
     }
 
-    fn decode(&self, data: &[u8]) -> Result<Decoded> {
+    fn decode(&self, data: &[u8], _threads: usize) -> Result<Decoded> {
         common::decode(open(data)?, u64::MAX)
     }
 }
@@ -161,12 +161,27 @@ impl Encoder for Webp {
         memory(shape.pixels(), bytes)
     }
 
-    fn encode(&self, image: &Image, quality: Option<u8>) -> Result<Vec<u8>> {
+    /// Rows of blocks are encoded at the same time, each one some blocks behind
+    /// the row above.
+    fn parallel(&self, shape: Shape) -> Parallel {
+        const BLOCK: u32 = 16;
+        const BEHIND: u32 = 4;
+
+        let rows = shape.height.div_ceil(BLOCK);
+        let started = shape.width.div_ceil(BLOCK * BEHIND);
+        // Bytes per pixel, measured plus 10%, see `tests/memory.rs`.
+        let bytes = if shape.alpha { 7.0 } else { 0.7 };
+        Parallel {
+            threads: rows.min(started) as usize,
+            memory: memory(shape.pixels(), bytes),
+        }
+    }
+
+    fn encode(&self, image: &Image, quality: Option<u8>, threads: usize) -> Result<Vec<u8>> {
         let (width, height) = image.shape().size();
-        // One thread is also the default, but `max_jobs` depends on it.
         let options = EncodeOptions::default()
             .with_quality(quality.unwrap_or(DEFAULT_QUALITY).into())
-            .with_threads(1);
+            .with_threads(threads);
 
         match image.shape().alpha {
             true => oxideav_webp::encode_rgba8(width, height, image.data(), &options),

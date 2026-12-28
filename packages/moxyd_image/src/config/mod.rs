@@ -21,8 +21,12 @@ pub const MAX_CONFIG_SIDE: u32 = 16383;
     expecting = "settings such as `max_memory: 1GiB`"
 )]
 pub struct Limits {
-    /// Images processed at once.
+    /// Threads for images, so also how many are processed at once.
     pub max_jobs: usize,
+    /// Threads of one image, if nobody else needs them. Half of `max_jobs` when
+    /// absent, rounded up.
+    #[serde(deserialize_with = "present")]
+    pub max_job_threads: Option<usize>,
     /// Estimated memory of these images, in bytes.
     #[serde(deserialize_with = "units::size")]
     pub max_memory: u64,
@@ -42,6 +46,7 @@ impl Default for Limits {
         let cores = thread::available_parallelism().map_or(1, |cores| cores.get());
         Self {
             max_jobs: (cores - 1).max(1),
+            max_job_threads: None,
             max_memory: 1 << 30,
             max_job_memory: None,
             max_queue: 16,
@@ -55,6 +60,16 @@ impl Limits {
     pub fn job_memory(&self) -> u64 {
         self.max_job_memory.unwrap_or(self.max_memory / 2)
     }
+
+    /// The effective limit of one image, with the thread that it always has.
+    pub fn job_threads(&self) -> usize {
+        self.max_job_threads.unwrap_or(self.max_jobs.div_ceil(2))
+    }
+}
+
+/// `null` is an error, like in [`units::optional_size`].
+fn present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<usize>, D::Error> {
+    usize::deserialize(deserializer).map(Some)
 }
 
 /// How one variant is made. Validated when deserialized; one that is built in
@@ -406,7 +421,7 @@ mod tests {
         assert_eq!(parse(json!({})).unwrap(), TransformConfig::default());
 
         let limits: Limits = serde_json::from_value(json!({
-            "max_jobs": 4, "max_memory": "1GiB", "max_job_memory": "512MiB",
+            "max_jobs": 4, "max_job_threads": 3, "max_memory": "1GiB", "max_job_memory": "512MiB",
             "max_queue": 16, "queue_timeout": "30s"
         }))
         .unwrap();
@@ -414,6 +429,7 @@ mod tests {
             limits,
             Limits {
                 max_jobs: 4,
+                max_job_threads: Some(3),
                 max_job_memory: Some(512 << 20),
                 ..Limits::default()
             }
@@ -433,6 +449,19 @@ mod tests {
         // Would look like no limit at all.
         let null = json!({ "max_job_memory": null });
         assert!(serde_json::from_value::<Limits>(null).is_err());
+    }
+
+    #[test]
+    fn one_job_gets_half_of_the_threads_by_default() {
+        let limits = |value| serde_json::from_value::<Limits>(value);
+
+        for (jobs, threads) in [(1, 1), (2, 1), (3, 2), (7, 4), (8, 4)] {
+            let limits = limits(json!({ "max_jobs": jobs })).unwrap();
+            assert_eq!(limits.job_threads(), threads, "{jobs}");
+        }
+        let own = limits(json!({ "max_jobs": 8, "max_job_threads": 8 })).unwrap();
+        assert_eq!(own.job_threads(), 8);
+        assert!(limits(json!({ "max_job_threads": null })).is_err());
     }
 
     /// Otherwise a valid config would fail on every image. Equal, so that it

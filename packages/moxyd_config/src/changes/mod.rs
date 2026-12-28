@@ -154,6 +154,7 @@ fn core(old: &CoreConfig, new: &CoreConfig, changes: &mut Changes) {
 fn image_limits(old: &Limits, new: &Limits, changes: &mut Changes) {
     let Limits {
         max_jobs: _,
+        max_job_threads: _,
         // Only as the default of `max_job_memory`.
         max_memory: _,
         max_job_memory: _,

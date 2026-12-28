@@ -1178,6 +1178,41 @@ async fn parallel_jobs_all_finish() {
     }
 }
 
+/// Otherwise the same file would have other contents on another server.
+#[tokio::test]
+async fn threads_do_not_change_the_result() {
+    // Transparency is encoded in another way.
+    for name in ["iphone.heic", "transparent.png"] {
+        let make = async |threads| {
+            let processor = ImageProcessor::new(Limits {
+                max_jobs: 8,
+                max_job_threads: Some(threads),
+                max_memory: 2 << 30,
+                ..Limits::default()
+            });
+            let job = Job {
+                outputs: vec![Output {
+                    transform: TransformConfig {
+                        width: Some(512),
+                        ..Default::default()
+                    },
+                    format: OutputFormat::Webp,
+                    quality: None,
+                }],
+                max_pixels: u64::MAX,
+            };
+            let input = chunks(&testdata(name));
+            let processed = processor.unwrap().process(input, job).await.unwrap();
+            let image = processed.images.boxed().next().await.unwrap().unwrap();
+            image.body.try_collect::<Vec<_>>().await.unwrap().concat()
+        };
+        let one = make(1).await;
+        for threads in [2, 8] {
+            assert!(make(threads).await == one, "{name} on {threads} threads");
+        }
+    }
+}
+
 // ------------------------------------------------------------ fingerprint
 
 /// These values are in the names of stored files. If one of them changes, every

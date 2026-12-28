@@ -34,9 +34,9 @@ fn decoded(name: &str) -> Vec<u8> {
     // Formats without a photo of their own are made from one.
     match name {
         "detailed.webp" => encoder(OutputFormat::Webp)
-            .encode(&PHOTO, Some(80))
+            .encode(&PHOTO, Some(80), 1)
             .unwrap(),
-        "detailed.png" => encoder(OutputFormat::Png).encode(&PHOTO, None).unwrap(),
+        "detailed.png" => encoder(OutputFormat::Png).encode(&PHOTO, None, 1).unwrap(),
         "detailed.gif" => {
             use image::{ExtendedColorType, codecs::gif::GifEncoder};
             let photo = scaled(&PHOTO, 1600, 1200);
@@ -61,7 +61,23 @@ fn decode(bencher: Bencher, name: &str) {
     let pixels = decoder.header(&data).unwrap().shape.pixels();
     bencher
         .counter(ItemsCount::new(pixels))
-        .bench_local(|| decoder.decode(&data).unwrap().image);
+        .bench_local(|| decoder.decode(&data, 1).unwrap().image);
+}
+
+const THREADS: [usize; 4] = [1, 2, 4, 8];
+
+#[divan::bench(sample_count = 5, args = THREADS)]
+fn decode_heic_on_threads(bencher: Bencher, threads: usize) {
+    let data = file("iphone.heic");
+    let decoder = decoder(&data).unwrap();
+    bencher.bench_local(|| decoder.decode(&data, threads).unwrap().image);
+}
+
+#[divan::bench(sample_count = 5, consts = [512, 1600, 4000], args = THREADS)]
+fn encode_webp_on_threads<const SIDE: u32>(bencher: Bencher, threads: usize) {
+    let image = scaled(&PHOTO, SIDE, SIDE);
+    let encoder = encoder(OutputFormat::Webp);
+    bencher.bench_local(|| encoder.encode(&image, None, threads).unwrap());
 }
 
 fn transform(bencher: Bencher, image: &Image, transform: &dyn Transform) {
@@ -130,7 +146,7 @@ fn encode<const SIDE: u32>(bencher: Bencher, format: OutputFormat) {
         .counter(ItemsCount::new(image.shape().pixels()))
         .bench_local(|| {
             encoder(format)
-                .encode(&image, format.default_quality())
+                .encode(&image, format.default_quality(), 1)
                 .unwrap()
         });
 }
@@ -156,6 +172,7 @@ fn jobs(bencher: Bencher, name: &str, count: usize, threads: usize) {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let processor = ImageProcessor::new(Limits {
         max_jobs: threads,
+        max_job_threads: None,
         max_memory: 4 << 30,
         max_job_memory: None,
         max_queue: count,

@@ -13,7 +13,8 @@ use futures::{StreamExt, stream};
 use moxyd_image::{
     BoxError, Error, Fit, ImageProcessor, Job, Limits, Output, OutputFormat, TransformConfig,
     internals::{
-        Decoder, FIXED_MEMORY, Image, Pipeline, Shape, decoder, encoder, estimate, estimate_decoded,
+        Decoder, FIXED_MEMORY, Image, Parallel, Pipeline, Shape, decoder, encoder, estimate,
+        estimate_decoded,
     },
     probe,
 };
@@ -65,10 +66,20 @@ fn check(failures: &mut Vec<String>, name: &str, estimate: u64, peak: u64, tight
     }
 }
 
+/// Runs `test` on one thread, and on two if the codec can: the second one adds
+/// the most. It also gets the memory for that.
+fn on_threads(parallel: Parallel, mut test: impl FnMut(usize, u64)) {
+    for threads in [1, 2] {
+        if threads <= parallel.threads {
+            test(threads, parallel.memory * (threads as u64 - 1));
+        }
+    }
+}
+
 fn decoders(failures: &mut Vec<String>) {
     let photo = picture(&file("detailed.jpg"));
     let shadow = transparent(&photo);
-    let encoded = |image: &Image, format| encoder(format).encode(image, Some(80)).unwrap();
+    let encoded = |image: &Image, format| encoder(format).encode(image, Some(80), 1).unwrap();
 
     for (name, data) in [
         ("detailed.jpg", file("detailed.jpg")),
@@ -81,11 +92,14 @@ fn decoders(failures: &mut Vec<String>) {
     ] {
         let decoder: &dyn Decoder = decoder(&data).unwrap();
         let (header, header_peak) = measure(|| decoder.header(&data).unwrap());
-        let (_, peak) = measure(|| decoder.decode(&data).unwrap());
-        let estimate = header.memory + FIXED_MEMORY;
-
         assert!(header_peak <= data.len() as u64 + FIXED_MEMORY, "{name}");
-        check(failures, &format!("decode {name}"), estimate, peak, true);
+        let parallel = decoder.parallel(&data).unwrap();
+        on_threads(parallel, |threads, more| {
+            let (_, peak) = measure(|| decoder.decode(&data, threads).unwrap());
+            let name = format!("decode {name} on {threads} threads");
+            let estimate = header.memory + more + FIXED_MEMORY;
+            check(failures, &name, estimate, peak, threads == 1);
+        });
     }
 }
 
@@ -95,28 +109,34 @@ fn encoders(failures: &mut Vec<String>) {
     for (width, height) in [(1600, 1200), (4000, 3000)] {
         for (format, quality) in ENCODINGS {
             let encoder = encoder(format);
-            let name = format!("encode {format:?} {quality:?} {width}x{height}");
             let shape = Shape::new(width, height, false);
-            let estimate = encoder.memory(shape, quality) + FIXED_MEMORY;
+            on_threads(encoder.parallel(shape), |threads, more| {
+                let name =
+                    format!("encode {format:?} {quality:?} {width}x{height} on {threads} threads");
+                let estimate = encoder.memory(shape, quality) + more + FIXED_MEMORY;
 
-            // The memory depends on the details, and one constant has to cover
-            // all photos. So only the largest peak must be close to it.
-            let peak = photos
-                .iter()
-                .map(|photo| scaled(photo, width, height))
-                .map(|photo| measure(|| encoder.encode(&photo, quality).unwrap()).1)
-                .max()
-                .unwrap();
-            check(failures, &name, estimate, peak, true);
+                // The memory depends on the details, and one constant has to cover
+                // all photos. So only the largest peak must be close to it.
+                let peak = photos
+                    .iter()
+                    .map(|photo| scaled(photo, width, height))
+                    .map(|photo| measure(|| encoder.encode(&photo, quality, threads).unwrap()).1)
+                    .max()
+                    .unwrap();
+                check(failures, &name, estimate, peak, threads == 1);
+            });
         }
 
         let image = transparent(&scaled(&photos[0], width, height));
         for format in [OutputFormat::Png, OutputFormat::Webp] {
             let encoder = encoder(format);
-            let estimate = encoder.memory(image.shape(), None) + FIXED_MEMORY;
-            let (_, peak) = measure(|| encoder.encode(&image, None).unwrap());
-            let name = format!("encode transparent {format:?} {width}x{height}");
-            check(failures, &name, estimate, peak, true);
+            on_threads(encoder.parallel(image.shape()), |threads, more| {
+                let estimate = encoder.memory(image.shape(), None) + more + FIXED_MEMORY;
+                let (_, peak) = measure(|| encoder.encode(&image, None, threads).unwrap());
+                let name =
+                    format!("encode transparent {format:?} {width}x{height} on {threads} threads");
+                check(failures, &name, estimate, peak, threads == 1);
+            });
         }
 
         for alpha in [false, true] {
@@ -127,7 +147,7 @@ fn encoders(failures: &mut Vec<String>) {
                     continue;
                 }
                 let estimate = encoder.memory(image.shape(), None) + FIXED_MEMORY;
-                let (_, peak) = measure(|| encoder.encode(&image, None).unwrap());
+                let (_, peak) = measure(|| encoder.encode(&image, None, 1).unwrap());
                 let name = format!("encode noise {format:?} {width}x{height}, alpha: {alpha}");
                 check(failures, &name, estimate * NOISE, peak, false);
             }
@@ -273,7 +293,7 @@ fn unused_alpha(failures: &mut Vec<String>) {
         .unwrap();
         let (_, peak) = measure(|| {
             let image = pipeline.transform(&rgba, || false).unwrap().unwrap();
-            pipeline.encode(&image).unwrap()
+            pipeline.encode(&image, 1).unwrap()
         });
         let estimate = estimate_decoded(rgba.memory(), rgba.shape(), &[pipeline]);
         let name = format!("unused alpha, {format:?}");

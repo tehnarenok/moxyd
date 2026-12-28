@@ -81,7 +81,7 @@ pub fn extra_files() -> Vec<(String, Vec<u8>)> {
 
 /// Decoded, turned and in sRGB.
 pub fn picture(data: &[u8]) -> Image {
-    let decoded = decoder(data).unwrap().decode(data).unwrap();
+    let decoded = decoder(data).unwrap().decode(data, 1).unwrap();
     let image = Orient(decoded.orientation)
         .apply(Cow::Owned(decoded.image))
         .unwrap();

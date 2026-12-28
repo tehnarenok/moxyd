@@ -1,7 +1,7 @@
 use zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
-use zune_heic::{HeicErrors, HeifDecoder};
+use zune_heic::HeifDecoder;
 
-use super::{Decoded, Decoder, Header, SourceFormat, common::spread_gray, memory};
+use super::{Decoded, Decoder, Header, Parallel, SourceFormat, common::spread_gray, memory};
 use crate::{
     error::{Error, Result},
     image::{Image, Orientation, Shape},
@@ -18,17 +18,20 @@ const PICTURE: f64 = 3.3;
 
 pub struct Heic;
 
-fn open<'a>(data: &'a [u8], layout: &Layout) -> Result<(HeifDecoder<ZCursor<&'a [u8]>>, Shape)> {
-    // Without `std` there are no threads, and no VideoToolbox on macOS, so
-    // results are the same everywhere.
+fn open<'a>(
+    data: &'a [u8],
+    layout: &Layout,
+    threads: usize,
+) -> Result<(HeifDecoder<ZCursor<&'a [u8]>>, Shape)> {
     let options = DecoderOptions::default()
-        .set_num_threads(1)
+        .set_num_threads(u8::try_from(threads).unwrap_or(u8::MAX))
+        // Results must be the same everywhere, so not on macOS either.
         .hvec_set_use_videotoolbox(false)
         .set_max_width(layout.width as usize)
         .set_max_height(layout.height as usize)
         .set_hevc_max_mdat_size(data.len());
     let mut decoder = HeifDecoder::new_with_options(ZCursor::new(data), options);
-    decoder.decode_headers().map_err(error)?;
+    decoder.decode_headers().map_err(Error::invalid)?;
 
     let missing = || Error::invalid("the HEIC has no picture");
     let side = |side: Option<usize>| {
@@ -49,11 +52,6 @@ fn open<'a>(data: &'a [u8], layout: &Layout) -> Result<(HeifDecoder<ZCursor<&'a 
 
     let shape = Shape::new(side(decoder.width())?, side(decoder.height())?, alpha);
     Ok((decoder, shape))
-}
-
-/// The error type does not implement `Error` without `std`.
-fn error(err: HeicErrors) -> Error {
-    Error::invalid(err.to_string())
 }
 
 impl Decoder for Heic {
@@ -82,7 +80,7 @@ impl Decoder for Heic {
 
     fn header(&self, data: &[u8]) -> Result<Header> {
         let layout = Layout::read(data)?;
-        let (_, shape) = open(data, &layout)?;
+        let (_, shape) = open(data, &layout, 1)?;
 
         // The result, canvases for turning and cropping, the plane of the
         // transparency, one coded picture and a copy of the file.
@@ -110,15 +108,24 @@ impl Decoder for Heic {
         })
     }
 
-    fn decode(&self, data: &[u8]) -> Result<Decoded> {
-        let (mut decoder, shape) = open(data, &Layout::read(data)?)?;
+    /// Tiles are decoded at the same time, one per thread.
+    fn parallel(&self, data: &[u8]) -> Result<Parallel> {
+        let layout = Layout::read(data)?;
+        Ok(Parallel {
+            threads: layout.tiles,
+            memory: memory(layout.picture, DECODE),
+        })
+    }
+
+    fn decode(&self, data: &[u8], threads: usize) -> Result<Decoded> {
+        let (mut decoder, shape) = open(data, &Layout::read(data)?, threads)?;
 
         let mut image = Image::zeroed(shape);
         let size = decoder.output_buffer_size().unwrap_or(0);
         // Gray takes less and is spread out afterwards.
         decoder
             .decode_into(&mut image.data_mut()[..size])
-            .map_err(error)?;
+            .map_err(Error::invalid)?;
         if size < image.data().len() {
             spread_gray(image.data_mut(), shape);
         }
@@ -159,6 +166,8 @@ struct Layout {
     cropped: bool,
     /// Some image is a grid of coded pictures.
     tiled: bool,
+    /// Coded pictures of the image that has the most.
+    tiles: usize,
 }
 
 impl Layout {
@@ -175,6 +184,7 @@ impl Layout {
             turned: false,
             cropped: false,
             tiled: false,
+            tiles: 1,
         };
 
         for item in Boxes(data) {
@@ -192,6 +202,10 @@ impl Layout {
                     Some((b"iprp", body)) => layout.read_properties(body)?.is_some(),
                     Some((b"iinf", body)) => {
                         layout.tiled = body.windows(4).any(|kind| kind == b"grid");
+                        true
+                    }
+                    Some((b"iref", body)) => {
+                        layout.tiles = most_parts(body).max(1);
                         true
                     }
                     Some(_) => true,
@@ -286,6 +300,24 @@ impl Reader<'_> {
                 .fold(0, |value, &byte| value << 8 | u64::from(byte)),
         )
     }
+}
+
+/// `iref`: of how many others an image is made. Only used to choose the number of
+/// threads, so what cannot be read does not count.
+fn most_parts(iref: &[u8]) -> usize {
+    let mut read = Reader(iref);
+    // The version is in the first byte, and decides how long the number of an
+    // item is.
+    let id = match read.uint(4).map(|start| start >> 24) {
+        Some(0) => 2,
+        _ => 4,
+    };
+    let parts = Boxes(read.0).flatten().filter_map(|(kind, body)| {
+        let mut read = Reader(body);
+        read.uint(id)?;
+        (kind == b"dimg").then_some(read.uint(2)? as usize)
+    });
+    parts.max().unwrap_or(0)
 }
 
 /// `iloc`: where the items are. Together they may not be much longer than the
@@ -427,10 +459,15 @@ mod tests {
         let data = include_bytes!("../../testdata/iphone.heic");
         let layout = Layout::read(data).unwrap();
 
-        // The tiles have 512x512 pixels, the HDR gain map is one picture.
+        // The photo has 45 tiles of 640x896 pixels. Another image in the file has
+        // more tiles, and the HDR gain map is one picture.
         assert_eq!(layout.picture, 3_064_320);
         assert_eq!((layout.width, layout.height), (5712, 5712));
         assert!(layout.turned && layout.tiled && !layout.cropped);
+        assert_eq!(layout.tiles, 48);
+
+        let single = include_bytes!("../../tests/fixtures/small.heic");
+        assert_eq!(Heic.parallel(single).unwrap().threads, 1);
     }
 
     /// The decoder would try to allocate all of it.

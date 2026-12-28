@@ -6,7 +6,7 @@ use super::Output;
 use crate::{
     config::{Fit, Target, check_quality},
     error::{Error, Result},
-    formats::{Encoder, ImageInfo, OutputFormat, encoder},
+    formats::{Encoder, ImageInfo, OutputFormat, Parallel, encoder},
     image::{Image, Shape},
     transform::{Fingerprint, Flatten, Pad, Resize, Transform},
 };
@@ -179,13 +179,23 @@ impl Pipeline {
         Ok(Some(image))
     }
 
+    /// How `encode` can share the work on the result of `transform`.
+    pub fn parallel(&self, image: &Image) -> Parallel {
+        let shape = image.shape();
+        let shape = match &self.flatten {
+            Some(flatten) => flatten.output(shape),
+            None => shape,
+        };
+        self.encoder.parallel(shape)
+    }
+
     /// Encodes the result of `transform`.
-    pub fn encode(&self, image: &Image) -> Result<Vec<u8>> {
+    pub fn encode(&self, image: &Image, threads: usize) -> Result<Vec<u8>> {
         let mut image = Cow::Borrowed(image);
         if let Some(flatten) = &self.flatten {
             image = flatten.apply(image)?;
         }
-        self.encoder.encode(&image, self.quality)
+        self.encoder.encode(&image, self.quality, threads)
     }
 }
 
