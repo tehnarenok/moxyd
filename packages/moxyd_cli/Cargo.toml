@@ -1,6 +1,6 @@
 [package]
 name = "moxyd_cli"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license.workspace = true
 # `tracing-utils` is not on crates.io.
