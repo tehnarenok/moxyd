@@ -121,6 +121,7 @@ open -> error                                  -> status
              -> 200 or 206
 ```
 
+- **Tiles** (`zoom@2_1_0.webp`) are read like variants, with the same headers. `zoom.json` is `application/json`, the same object as in the answer of an upload.
 - **`If-None-Match`:** a list, compared weakly. `*` is ignored, because without the storage nobody knows whether the object exists.
 - **`Range`:** only for `_orig`, with `Accept-Ranges: bytes`. One range. With several ranges, another unit, or an `If-Range` that is not exactly the ETag, the whole file is sent. A range beyond the end is 416 with `Content-Range: bytes */<size>`.
 - **`HEAD`** does the same as `GET` and drops the body, so all headers are identical. For a missing variant it generates it.
@@ -226,6 +227,7 @@ With a real `Core` on a temporary folder. Most call the router directly, section
 - **Every row** of the tables in the root spec, section 4, and of sections 3 and 7 here.
 - **304** with a storage that fails on every call. `If-None-Match` as a list, weak, `*`.
 - **`Range`:** first and last byte, open and suffix ranges, several, beyond the end, `If-Range`. The same with encryption.
+- **Tiles:** an upload with `tiles` in its answer, `zoom.json`, a tile with its headers, 404 outside of the image. One signature for the template opens all of them.
 - **`HEAD`** has the same headers as `GET` for every kind of URL.
 - **`Cache-Control`** for each combination of grant and `cdn`; `max-age` near the end of the TTL and of a signature. **Nothing private is ever `public` without `no-cache`, except for signed URLs.**
 - **CORS:** listed, unlisted and no origin; `"*"`; unknown bucket; the headers on every error; `Vary: Origin` always.

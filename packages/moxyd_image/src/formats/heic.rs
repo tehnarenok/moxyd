@@ -1,11 +1,14 @@
 use zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
 use zune_heic::HeifDecoder;
 
-use super::{Decoded, Decoder, Header, Parallel, SourceFormat, common::spread_gray, memory};
+use super::{
+    Decoded, Decoder, Header, Parallel, SourceFormat,
+    common::{divide_by_alpha, spread_gray},
+    is_usable_profile, memory,
+};
 use crate::{
     error::{Error, Result},
     image::{Image, Orientation, Shape},
-    math::{MAX_8, div_round},
 };
 
 /// Brands of HEVC still images. `mif1` alone could also be AVIF.
@@ -136,19 +139,11 @@ impl Decoder for Heic {
         Ok(Decoded {
             image,
             orientation: Orientation::NORMAL,
-            profile: decoder.icc_data().cloned(),
+            profile: decoder
+                .icc_data()
+                .filter(|profile| is_usable_profile(profile.len()))
+                .cloned(),
         })
-    }
-}
-
-fn divide_by_alpha(rgba: &mut [u8]) {
-    for pixel in rgba.as_chunks_mut::<4>().0 {
-        let alpha = u32::from(pixel[3]);
-        if (1..MAX_8).contains(&alpha) {
-            for sample in &mut pixel[..3] {
-                *sample = div_round(u32::from(*sample) * MAX_8, alpha).min(MAX_8) as u8;
-            }
-        }
     }
 }
 

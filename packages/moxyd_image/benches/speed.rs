@@ -156,6 +156,7 @@ fn webp(transform: TransformConfig) -> Output {
         transform,
         format: OutputFormat::Webp,
         quality: None,
+        tiles: None,
     }
 }
 

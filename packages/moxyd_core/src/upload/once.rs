@@ -145,13 +145,13 @@ impl Inner {
     ) -> Result<()> {
         let key = key(object, Part::Meta);
         if let Some(token) = token {
-            let is_mine = self.store.in_time(&key, self.use_token(object, token));
+            let is_mine = self.store.in_time(&key, 0, self.use_token(object, token));
             if !is_mine.await? {
                 return Err(Error::AlreadyUsed);
             }
         }
         self.store
-            .in_time(&key, self.write_meta(object, meta))
+            .in_time(&key, 0, self.write_meta(object, meta))
             .await
     }
 

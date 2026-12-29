@@ -6,10 +6,12 @@ use serde::{
     de::{self, DeserializeSeed, IntoDeserializer, MapAccess, value::MapAccessDeserializer},
 };
 
-/// `mode` and `formats` next to the settings of `TransformConfig`.
+/// `mode`, `formats` and `tiles` next to the settings of `TransformConfig`.
 pub struct Variant {
     pub mode: Mode,
     pub formats: BTreeMap<Source, Vec<OutputFormat>>,
+    /// Side of a tile.
+    pub tiles: Option<u32>,
     pub transform: TransformConfig,
 }
 
@@ -37,6 +39,15 @@ impl<'de> Deserialize<'de> for Source {
     }
 }
 
+impl Source {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Format(format) => format.name(),
+            Self::Others => "*",
+        }
+    }
+}
+
 /// `#[serde(flatten)]` would accept unknown fields, so `widht: 128` would give
 /// pictures of full size.
 impl<'de> Deserialize<'de> for Variant {
@@ -58,11 +69,16 @@ impl<'de> Deserialize<'de> for Variant {
                 let transform: TransformConfig =
                     Deserialize::deserialize(MapAccessDeserializer::new(rest))?;
 
+                if let Some(size) = own.tiles {
+                    transform.validate_tiles(size).map_err(de::Error::custom)?;
+                }
+
                 Ok(Variant {
                     mode: own.mode.ok_or_else(|| de::Error::missing_field("mode"))?,
                     formats: own
                         .formats
                         .ok_or_else(|| de::Error::missing_field("formats"))?,
+                    tiles: own.tiles,
                     transform,
                 })
             }
@@ -76,6 +92,7 @@ impl<'de> Deserialize<'de> for Variant {
 struct Own {
     mode: Option<Mode>,
     formats: Option<BTreeMap<Source, Vec<OutputFormat>>>,
+    tiles: Option<u32>,
 }
 
 /// The map without the fields in `Own`, which are put there on the way.
@@ -95,6 +112,7 @@ impl<'de, A: MapAccess<'de>> MapAccess<'de> for Rest<'_, A> {
             match key.as_str() {
                 "mode" => self.own.mode = Some(self.map.next_value()?),
                 "formats" => self.own.formats = Some(self.map.next_value()?),
+                "tiles" => self.own.tiles = Some(self.map.next_value()?),
                 _ => return seed.deserialize(key.into_deserializer()).map(Some),
             }
         }

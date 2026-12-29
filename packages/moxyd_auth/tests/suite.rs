@@ -1175,10 +1175,27 @@ fn one_signature_for_all_variants() {
     let (path, query) = split(&signed);
     let check = |path: &str| check_url(path, &query, NOW);
 
-    for name in ["small", "small.webp", "added-later.jpeg"] {
+    for name in [
+        "small",
+        "small.webp",
+        "added-later.jpeg",
+        "zoom@0_0_0",
+        "zoom@4_8_11.webp",
+        "zoom.json",
+    ] {
         assert_eq!(check(&path.replace("{variant}", name)), Ok(()), "{name}");
     }
-    for name in ["_orig", "_meta", "*", "{variant}", "", "a/b", ".."] {
+    for name in [
+        "_orig",
+        "_meta",
+        "*",
+        "{variant}",
+        "",
+        "a/b",
+        "..",
+        "zoom@01_0_0",
+        "zoom@1_0",
+    ] {
         let path = path.replace("{variant}", name);
         let expected = match name {
             "_orig" => is_malformed(check(&path)),
@@ -1203,7 +1220,7 @@ fn one_signature_for_all_variants() {
     assert!(is_bad_signature(check_url(&path, &with, NOW)));
 
     // One exact URL covers no other name.
-    for name in ["small.webp", "_orig", "large"] {
+    for name in ["small.webp", "_orig", "large", "small@0_0_0"] {
         let path = path.replace("small", name);
         assert!(is_bad_signature(check_url(&path, &query, NOW)), "{name}");
     }

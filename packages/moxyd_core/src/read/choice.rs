@@ -6,8 +6,10 @@ use moxyd_image::{
     ImageInfo, ImageProcessor, Output, OutputFormat, SourceFormat, fingerprint, plan,
 };
 
+use moxyd_types::{Tile, UrlVariant};
+
 use crate::{
-    config::{Mode, Variant},
+    config::{Mode, TILES_INFO, Variant},
     error::{Error, Result},
 };
 
@@ -15,7 +17,7 @@ use crate::{
 #[derive(Debug, PartialEq, Eq)]
 pub struct Candidate {
     pub output: Output,
-    /// `<variant>_<fingerprint>.<format>`
+    /// `<variant>_<fingerprint>.<format>`, or `.tiles` for a file with tiles.
     pub file: String,
 }
 
@@ -25,6 +27,8 @@ pub struct Choices {
     /// Of the variant.
     pub name: String,
     mode: Mode,
+    /// Whether it can only be read tile by tile.
+    has_tiles: bool,
     /// Has every source format, and no list is empty.
     outputs: HashMap<SourceFormat, Vec<Arc<Candidate>>>,
 }
@@ -55,19 +59,41 @@ impl Choices {
                         moxyd_image::Error::InvalidConfig(reason) => fail(&reason),
                         err => fail(&err.to_string()),
                     })?;
+                    let extension = match output.tiles {
+                        Some(_) => "tiles",
+                        None => output.format.name(),
+                    };
                     Ok(Arc::new(Candidate {
-                        file: format!("{name}_{}.{}", fingerprint(output), output.format.name()),
+                        file: format!("{name}_{}.{extension}", fingerprint(output)),
                         output: output.clone(),
                     }))
                 })
                 .collect::<Result<_>>()?;
             outputs.insert(source, list);
         }
+        let mut tiles = variant
+            .outputs
+            .values()
+            .flatten()
+            .map(|output| output.tiles);
+        let first = tiles.next().flatten();
+        if tiles.any(|tiles| tiles != first) {
+            return Err(fail("`tiles` must be the same for all formats"));
+        }
         Ok(Self {
             name: name.into(),
             mode: variant.mode,
+            has_tiles: first.is_some(),
             outputs,
         })
+    }
+
+    /// The variant whose tiles `zoom.json` describes.
+    pub fn described_by(name: &str, variants: &HashMap<String, Arc<Self>>) -> Option<Arc<Self>> {
+        let UrlVariant { name, tile, format } = UrlVariant::parse(name)?;
+        let choices = variants.get(name)?;
+        let is_info = choices.has_tiles && tile.is_none() && format == Some(TILES_INFO);
+        is_info.then(|| choices.clone())
     }
 
     fn of(&self, source: SourceFormat) -> &[Arc<Candidate>] {
@@ -100,24 +126,33 @@ impl Choices {
 #[derive(Clone, Debug)]
 pub struct Wanted {
     pub choices: Arc<Choices>,
+    /// Exactly if the variant has tiles.
+    pub tile: Option<Tile>,
     explicit: Option<OutputFormat>,
     accepted: Vec<OutputFormat>,
 }
 
 impl Wanted {
-    /// `name` is `small` or `small.webp`. `None` if the config has no such
-    /// variant, or never makes this format of it.
+    /// `name` is `small`, `small.webp` or `zoom@0_0_0.webp`. `None` if the config
+    /// has no such variant, or never makes this format of it. A file with tiles
+    /// is never read as a whole.
     pub fn new(
         name: &str,
         variants: &HashMap<String, Arc<Choices>>,
         accepted: &[OutputFormat],
     ) -> Option<Self> {
-        let (name, explicit) = match name.split_once('.') {
-            Some((name, format)) => (name, Some(parse_format(format)?)),
-            None => (name, None),
+        let UrlVariant { name, tile, format } = UrlVariant::parse(name)?;
+        let explicit = match format {
+            Some(format) => Some(parse_format(format)?),
+            None => None,
         };
+        let choices = variants.get(name)?;
+        if choices.has_tiles != tile.is_some() {
+            return None;
+        }
         let wanted = Self {
-            choices: variants.get(name)?.clone(),
+            choices: choices.clone(),
+            tile,
             explicit,
             accepted: accepted.into(),
         };
@@ -177,6 +212,7 @@ mod tests {
             transform: TransformConfig::default(),
             format,
             quality: None,
+            tiles: None,
         };
         let outputs = SourceFormat::ALL.map(|source| {
             let list = match source {
@@ -313,6 +349,7 @@ mod tests {
             transform: TransformConfig::default(),
             format: Png,
             quality: None,
+            tiles: None,
         };
         let all = |outputs: Vec<Output>| Variant {
             mode: Mode::Lazy,
@@ -326,11 +363,78 @@ mod tests {
         missing.outputs.remove(&SourceFormat::Gif);
         let quality = Output {
             quality: Some(80),
-            ..valid
+            ..valid.clone()
         };
         for variant in [all(vec![]), missing, all(vec![quality])] {
             let result = Choices::new("a", &variant);
             assert!(matches!(result, Err(Error::InvalidConfig(_))));
         }
+
+        let tiled = Output {
+            tiles: Some(512),
+            ..valid.clone()
+        };
+        assert!(Choices::new("a", &all(vec![tiled.clone()])).is_ok());
+        let too_small = Output {
+            tiles: Some(100),
+            ..valid.clone()
+        };
+        for outputs in [vec![valid, tiled], vec![too_small]] {
+            let result = Choices::new("a", &all(outputs));
+            assert!(matches!(result, Err(Error::InvalidConfig(_))));
+        }
+    }
+
+    #[test]
+    fn names_of_tiles() {
+        let mut variants = variants(Mode::Lazy, &[Webp, Png], &[Webp]);
+        let output = |format| Output {
+            transform: TransformConfig::default(),
+            format,
+            quality: None,
+            tiles: Some(512),
+        };
+        let zoom = Variant {
+            mode: Mode::Lazy,
+            outputs: SourceFormat::ALL
+                .map(|source| (source, vec![output(Webp), output(Png)]))
+                .into(),
+        };
+        let zoom = Choices::new("zoom", &zoom).unwrap();
+        variants.insert("zoom".into(), Arc::new(zoom));
+
+        for name in ["zoom@0_0_0", "zoom@3_1_2.png", "small", "small.png"] {
+            assert!(Wanted::new(name, &variants, &[]).is_some(), "{name}");
+        }
+        for name in [
+            "zoom",
+            "zoom.webp",
+            "zoom.json",
+            "zoom.tiles",
+            "zoom@0_0_0.jpeg",
+            "zoom@0_0_0.json",
+            "zoom@01_0_0",
+            "small@0_0_0",
+            "small.json",
+        ] {
+            assert!(Wanted::new(name, &variants, &[]).is_none(), "{name}");
+        }
+        for (name, expected) in [
+            ("zoom.json", true),
+            ("zoom", false),
+            ("zoom.webp", false),
+            ("zoom@0_0_0.json", false),
+            ("small.json", false),
+            ("other.json", false),
+        ] {
+            let choices = Choices::described_by(name, &variants);
+            assert_eq!(choices.is_some(), expected, "{name}");
+        }
+        let file = &Wanted::new("zoom@0_0_0", &variants, &[]).unwrap().known();
+        let file = &file.as_ref().unwrap().file;
+        assert!(
+            file.starts_with("zoom_") && file.ends_with(".tiles"),
+            "{file}"
+        );
     }
 }

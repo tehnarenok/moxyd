@@ -3,7 +3,9 @@
 use std::{collections::BTreeSet, time::Duration};
 
 use moxyd_auth::PublicUrl;
-use moxyd_core::{Access, Bucket, Files, Images, Tenant, Unknown, Variant, Visibility};
+use moxyd_core::{
+    Access, Bucket, Files, Images, SourceLimit, Tenant, Unknown, Variant, Visibility,
+};
 use moxyd_image::SourceFormat;
 use moxyd_proxy::{BucketHttp, Caching, Cdn, Cors};
 use moxyd_storage::BucketConfig;
@@ -84,7 +86,13 @@ fn files(old: &Files, new: &Files, path: &str, changes: &mut Changes) {
         allow: old_allow,
         unknown,
     } = old;
-    max_size(*old_size, new.max_size, path, changes);
+    lower_limit(
+        *old_size,
+        new.max_size,
+        format_size,
+        format!("{path}.max_size"),
+        changes,
+    );
 
     let gone = match (old_allow, &new.allow) {
         (_, None) => String::new(),
@@ -110,17 +118,32 @@ fn files(old: &Files, new: &Files, path: &str, changes: &mut Changes) {
     }
 }
 
-fn max_size(old: u64, new: u64, path: &str, changes: &mut Changes) {
+fn lower_limit(old: u64, new: u64, show: fn(u64) -> String, path: String, changes: &mut Changes) {
     if new < old {
-        changes.warn(
-            Effect::Links,
-            format!("{path}.max_size"),
-            format!(
-                "{} -> {}, some uploads may be refused",
-                format_size(old),
-                format_size(new)
-            ),
-        );
+        let (old, new) = (show(old), show(new));
+        let message = format!("{old} -> {new}, some uploads may be refused");
+        changes.warn(Effect::Links, path, message);
+    }
+}
+
+/// One change if it is the same for all formats, otherwise one for each.
+fn source_limit(
+    old: &SourceLimit,
+    new: &SourceLimit,
+    show: fn(u64) -> String,
+    path: String,
+    changes: &mut Changes,
+) {
+    let all: BTreeSet<_> = old
+        .iter()
+        .map(|(format, old)| (old, new.get(format)))
+        .collect();
+    if let (1, Some((old, new))) = (all.len(), all.first()) {
+        return lower_limit(*old, *new, show, path, changes);
+    }
+    for (format, old) in old.iter() {
+        let path = format!("{path}.{}", format.name());
+        lower_limit(old, new.get(format), show, path, changes);
     }
 }
 
@@ -130,17 +153,11 @@ fn images(old: &Images, new: &Images, path: &str, changes: &mut Changes) {
         max_pixels,
         variants,
     } = old;
-    max_size(*old_size, new.max_size, path, changes);
-    if new.max_pixels < *max_pixels {
-        changes.warn(
-            Effect::Links,
-            format!("{path}.max_pixels"),
-            format!(
-                "{max_pixels} -> {}, some uploads may be refused",
-                new.max_pixels
-            ),
-        );
-    }
+    let size = format!("{path}.max_size");
+    source_limit(old_size, &new.max_size, format_size, size, changes);
+    let pixels = format!("{path}.max_pixels");
+    let show = |pixels: u64| pixels.to_string();
+    source_limit(max_pixels, &new.max_pixels, show, pixels, changes);
     for (name, old) in variants {
         let path = format!("{path}.variants.{name}");
         match new.variants.get(name) {
@@ -190,9 +207,46 @@ fn variant(old: &Variant, new: &Variant, path: &str, changes: &mut Changes) {
             format!("no longer `{format}`{of}, URLs with this format are 404"),
         );
     }
+    tiles(old, new, path, changes);
     if is_made_again {
         changes.warn(Effect::Cost, path, "all its images are made again");
     }
+}
+
+/// The URL of a tile has no size in it, and browsers and CDNs keep old tiles.
+fn tiles(old: &Variant, new: &Variant, path: &str, changes: &mut Changes) {
+    // All outputs of a variant have the same settings.
+    let output = |variant: &Variant| variant.outputs.values().flatten().next().cloned();
+    let (Some(old), Some(new)) = (output(old), output(new)) else {
+        return;
+    };
+    let message = match (old.tiles, new.tiles) {
+        (None, None) => return,
+        (Some(size), Some(new_size)) if size == new_size => {
+            let (old, new) = (&old.transform, &new.transform);
+            for (side, old, new) in [
+                ("width", old.width, new.width),
+                ("height", old.height, new.height),
+            ] {
+                if old != new {
+                    changes.warn(
+                        Effect::Links,
+                        format!("{path}.{side}"),
+                        "larger images get other levels, the same URL can be another part of \
+                         them or 404. Use a new name for the variant",
+                    );
+                }
+            }
+            return;
+        }
+        (None, Some(_)) => "added, URLs without a tile are 404".into(),
+        (Some(_), None) => "removed, URLs of tiles and of their `.json` are 404".into(),
+        (Some(old), Some(new)) => format!(
+            "{old} -> {new}, the same URL is another part of the image or 404. Use a new name \
+             for the variant"
+        ),
+    };
+    changes.error(Effect::Links, format!("{path}.tiles"), message);
 }
 
 /// `path` is that of a tenant, or of the bucket for objects without one.

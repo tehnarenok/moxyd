@@ -19,7 +19,7 @@ use axum::{
 };
 use futures::{FutureExt, stream};
 use moxyd_auth::{ObjectPath, UrlName, Urls};
-use moxyd_core::{MediaInfo, MediaType, OutputFormat, Read, Uploaded};
+use moxyd_core::{MediaInfo, MediaType, Read, Uploaded, UploadedVariant};
 use serde::Serialize;
 
 pub use caching::CacheHeaders;
@@ -140,12 +140,7 @@ struct ImageJson<'a> {
     width: u32,
     height: u32,
     url_template: String,
-    variants: BTreeMap<&'a str, VariantJson>,
-}
-
-#[derive(Serialize)]
-struct VariantJson {
-    formats: Vec<&'static str>,
+    variants: BTreeMap<&'a str, &'a UploadedVariant>,
 }
 
 pub fn uploaded(urls: &Urls, uploaded: &Uploaded) -> Result<Response, Refusal> {
@@ -170,15 +165,7 @@ pub fn uploaded(urls: &Urls, uploaded: &Uploaded) -> Result<Response, Refusal> {
             url_template: url(UrlName::Template)?,
             variants: variants
                 .iter()
-                .map(|variant| {
-                    let formats = variant
-                        .formats
-                        .iter()
-                        .copied()
-                        .map(OutputFormat::name)
-                        .collect();
-                    (variant.name.as_str(), VariantJson { formats })
-                })
+                .map(|variant| (variant.name.as_str(), variant))
                 .collect(),
         }),
         // A new kind of media has at least what all have.

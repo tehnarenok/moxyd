@@ -3,7 +3,8 @@
 A media proxy in front of S3 or a folder. It stores files and images, makes smaller versions of the images, and lets only the right people see them.
 
 - **One program, one config file.** No database, no queue.
-- **Images in the sizes you need.** JPEG, PNG, GIF, WebP and HEIC in, JPEG, PNG and WebP out. Only the sizes in your config are possible, so nobody can keep your server busy with others.
+- **Images in the sizes you need.** JPEG, PNG, GIF, WebP, HEIC and TIFF in, JPEG, PNG and WebP out. Only the sizes in your config are possible, so nobody can keep your server busy with others.
+- **Large images in tiles.** A viewer such as OpenSeadragon loads only the part of a scanned map that is on the screen.
 - **Private by default.** Access is a signed link, or a cookie that your backend makes itself, without asking moxyd.
 - **Uploads go directly from the browser to moxyd,** not through your backend.
 - **Encryption,** if you want it. Your S3 provider then cannot open the files.

@@ -95,7 +95,7 @@ The same number means different things in different formats, so there is no comm
 
 ### Invalid settings
 
-These are config errors: `aspect` or `enlarge` without `width` and `height`; all of `width`, `height` and `aspect`; `fit` or `position` without a box; `position` with `inside`; a side of 0 or above 16383; quality for PNG.
+These are config errors: `aspect` or `enlarge` without `width` and `height`; all of `width`, `height` and `aspect`; `fit` or `position` without a box; `position` with `inside`; a side of 0 or above 16383; quality for PNG. With tiles (section 5) also `aspect`, `enlarge`, `fit` and `position`, and a tile with a side below 128 or above 1024.
 
 ## 2. Processing order
 
@@ -110,7 +110,7 @@ The order is fixed:
 7. *watermark, later;*
 8. add the margins of `pad`;
 9. replace transparency, if the output is JPEG;
-10. encode without metadata.
+10. encode without metadata, or cut into tiles and encode them, section 5.
 
 After step 5, an alpha channel without a single transparent pixel is removed: many PNG files have one, and encoding it needs much more time and memory.
 
@@ -126,6 +126,16 @@ pub fn detect(head: &[u8]) -> Option<SourceFormat>;
 
 /// Reads the header only. Dimensions are after EXIF orientation.
 pub fn probe(data: &[u8]) -> Result<ImageInfo>;
+
+/// The same for a TIFF that is not in memory. Never reads by itself. `parts` are
+/// pieces of the file and where they start.
+pub fn probe_parts(size: u64, parts: &[(u64, Bytes)]) -> Result<Probe>;
+
+pub enum Probe {
+    Done(ImageInfo),
+    /// Read 64 KiB from here and ask again.
+    Missing(u64),
+}
 
 /// Size of the result, or `TooLarge` if the format cannot hold it. No decoding.
 pub fn plan(source: &ImageInfo, output: &Output) -> Result<(u32, u32)>;
@@ -162,10 +172,11 @@ pub struct Output {
     pub transform: TransformConfig,
     pub format: OutputFormat,     // Jpeg | Png | Webp
     pub quality: Option<u8>,      // resolved by the caller, None for PNG
+    pub tiles: Option<u32>,       // side of a tile. The result is then the file of section 5
 }
 
 pub struct ImageInfo {
-    pub format: SourceFormat,     // Jpeg | Png | Gif | Webp | Heic
+    pub format: SourceFormat,     // Jpeg | Png | Gif | Webp | Heic | Tiff
     pub width: u32,
     pub height: u32,
     pub alpha: bool,              // may be transparent, according to the header
@@ -190,11 +201,12 @@ pub struct ProcessedImage {
 - `ImageProcessor` is cheap to clone, and all clones share one queue. Create it **once** per process, otherwise the limits do not hold.
 - `TransformConfig` holds the settings of section 1. It is deserialized from the config and validated. `mode` and `formats` of a variant belong to `moxyd_core`.
 - If one output fails, the others are still returned. This includes outputs that are too large, see section 4.
+- `probe_parts` gives up after 16 parts with `InvalidImage`. Real files need one or two.
 - An empty `outputs` is an error. For dimensions alone, use `probe`.
 
 **Streams are only the interface.** Image formats cannot be resized piece by piece here, so the crate holds the whole source, the decoded pixels and the encoded results in memory. The limits below keep this under control.
 
-**Fingerprint.** The first 8 hex digits of SHA-256 over the pipeline version and all effective settings in a fixed order. The pipeline version is a constant, raised whenever a codec or the processing changes the output. Crates that affect the output are pinned to exact versions, so that an update is always a decision. A new optional setting must not change the fingerprint while it is unused.
+**Fingerprint.** The first 8 hex digits of SHA-256 over the pipeline version and all effective settings in a fixed order. The pipeline version is a constant, raised whenever a codec or the processing changes the output. Crates that affect the output are pinned to exact versions, so that an update is always a decision. A new optional setting must not change the fingerprint while it is unused, as `tiles`.
 
 ## 4. Limits
 
@@ -262,6 +274,7 @@ plus 2 MiB for fixed buffers
 | PNG, 16-bit | 10, with transparency 12; gray 5.5 and 9 |
 | GIF | 4.4 |
 | WebP | 5.5, with transparency 11.6, lossless 7.7, animated 13.2 |
+| TIFF | C, plus the largest strip if it cannot be decoded right into the image: 16 bits, CMYK, JPEG |
 
 | Encoder | E, bytes per pixel |
 |---|---|
@@ -279,7 +292,22 @@ plus 2 MiB for fixed buffers
 | PNG | 3, with transparency 4 |
 | WebP | 0.4, above quality 90: 0.75 |
 
-These are the highest values measured on real photos plus 10%. Benchmarks repeat the measurement, and the memory test keeps the constants correct (section 9). D also takes into account sizes inside the file that differ from the size of the image, such as HEIC tiles, so a damaged file cannot make a decoder allocate much more than was estimated.
+These are the highest values measured on real photos plus 10%. Benchmarks repeat the measurement, and the memory test keeps the constants correct (section 10). D also takes into account sizes inside the file that differ from the size of the image, such as HEIC tiles, so a damaged file cannot make a decoder allocate much more than was estimated.
+
+An output with tiles has its own formula, because the image is cut and not copied:
+
+```
+output = result pixels × C / 4 + threads × tile² × (C + E)
+         and result pixels × C, if the image has to be resized first
+result = result pixels × 4/3 × R + 16 KiB
+```
+
+So the largest image for tiles depends on `max_job_memory`:
+
+| | 512 MiB, default | 2 GiB |
+|---|---|---|
+| JPEG, PNG, TIFF, 8-bit without transparency | about 120 megapixels | about 490 |
+| HEIC | about 75 | about 300 |
 
 **Too large for `max_job_memory`.** One heavy output does not stop the others:
 
@@ -305,7 +333,7 @@ Decoding, resizing and encoding never run on Tokio threads, neither on its worke
 
 - `ImageProcessor` owns `max_jobs` dedicated threads named `moxyd-image-N`. They take jobs from the queue, so they are gate 3.
 - They run with lowered priority (nice 10 on Linux, a lower QoS class on macOS), so that the web server gets the CPU first. If the priority cannot be set, a warning is logged and work continues.
-- **One image can use more than one thread**, up to `max_job_threads`. The tiles of a HEIC and the rows of a WebP are made at the same time. The other steps take little time or cannot be divided, and stay on one thread.
+- **One image can use more than one thread**, up to `max_job_threads`. The tiles of a HEIC, the rows of a WebP and the tiles of an output are made at the same time. The other steps take little time or cannot be divided, and stay on one thread.
   - The job borrows the other threads from gate 3, together with the memory that they need, before decoding and before each output, and returns them right after it. It takes only what is free now and never waits. So all images together never use more than `max_jobs` threads, and when many images wait, each of them gets one.
   - The result is the same for every number of threads, so the pipeline version does not depend on it.
   - With `max_jobs: 1`, which is the default for one or two cores, nothing can be borrowed.
@@ -316,14 +344,56 @@ Decoding, resizing and encoding never run on Tokio threads, neither on its worke
 
 The blocking pool is avoided because it has no priorities and is shared with filesystem calls.
 
-## 5. Safety
+## 5. Tiles
+
+One output, several sizes of the image, each cut into squares of `tiles` pixels. The levels and the addresses of tiles are in the [root spec](../../SPEC.md#5-images).
+
+`max_zoom` is the smallest number for which `ceil(width / 2^max_zoom)` and `ceil(height / 2^max_zoom)` are not above `tiles`. Level `z` has the sides `ceil(side / 2^(max_zoom - z))`.
+
+**Making them**
+
+1. Cut the image into tiles and encode them, on all threads that the job can borrow.
+2. Halve the image: every pixel is the average of 2×2, sides are rounded up.
+3. Repeat until level 0 is done, then put the file together.
+
+- Every tile is encoded on one thread, so the bytes do not depend on the number of threads.
+- Only the current level and the next one are in memory.
+- The limits of a format, such as 16383 pixels per side for WebP, apply to a tile and not to the image. A panorama of 30000×5000 works.
+
+**All tiles are in one file.** Nothing can be added to a file on S3, so it is written once. Making single tiles would save nothing: for one tile the whole image has to be decoded.
+
+```
+"TILE" | version u8 = 1 | format u8 | tile size u16 | width u32 | height u32
+offsets   u32 each: where every tile starts, and where the last one ends
+tiles     level 0 first, every level row by row
+```
+
+- Numbers are big-endian. `format` is 1 for JPEG, 2 for PNG, 3 for WebP. `width` and `height` are those of the largest level.
+- The number of tiles follows from the first 16 bytes. So the place of an offset can be calculated.
+- `offsets` start from the beginning of the file. They must grow and end with its size, otherwise the file is damaged.
+- A file above 4 GiB is `TooLarge`.
+- The small levels come first, because a viewer starts with them: the first 64 KiB have the index and often the first tiles. The index of a photo with 4284×5712 pixels has 628 bytes, and 64 KiB are enough for 16 000 tiles, about 3 gigapixels.
+
+`TileIndex` reads and writes the index, and says where a tile is. `Tiles` calculates the levels without a file.
+
+**Measured** with a 24-megapixel photo from an iPhone, WebP at quality 75:
+
+| | One WebP | Tiles of 512 |
+|---|---|---|
+| Size | 2.9 MB | 4.3 MB, 152 tiles of about 25 KB |
+| Encoding, one thread | 3.9 s | 6.7 s |
+| Encoding, two threads | 2.1 s | 3.4 s |
+
+Images that do not fit into memory as a whole: [a plan](../../specs/GIGAPIXEL.md).
+
+## 6. Safety
 
 - Decoders receive files from outside. Dimensions are checked against `max_pixels` before decoding, and decoders get their own allocation limits where they support them.
 - A panic in a codec fails only its own job and releases its permits. This needs `panic = "unwind"`; the crate does not compile with `panic = "abort"`.
 - An output side above the limit of the format (WebP 16383, JPEG and PNG 65535) is rejected with `TooLarge` before decoding, without stopping the other outputs. This can happen with a very long panorama.
 - A running codec cannot be stopped from outside. A file that is slow to decode holds its thread until it finishes.
 
-## 6. Errors
+## 7. Errors
 
 | Error | Meaning | HTTP |
 |---|---|---|
@@ -335,7 +405,7 @@ The blocking pool is avoided because it has no priorities and is shared with fil
 | `Input` | The caller's input stream failed | depends on the cause |
 | `Encode` | Encoding failed | 500 |
 
-## 7. Tests
+## 8. Tests
 
 - **Sizes:** every row of the tables above, rounding, 1-pixel sides, sources smaller than the box in one or both directions, no size at all.
 - **Crop position:** a source with differently coloured corners, for every `position`.
@@ -344,15 +414,17 @@ The blocking pool is avoided because it has no priorities and is shared with fil
 - **Transparency:** kept in PNG and WebP, replaced in JPEG. No dark edges after resizing `transparent.png`.
 - **Damaged files:** truncated and random data for every format return errors, never a panic or a hang.
 - **Metadata:** no EXIF, GPS or ICC in any output.
-- **Memory:** see section 9.
+- **Tiles:** sizes and numbers for odd sides, exactly one tile, one pixel and long panoramas. Tiles of the largest level put together are the image. A fixed file can always be read; damaged ones are errors: cut off, offsets that do not grow or go beyond the end.
+- **TIFF:** files of libtiff for every row of the table in section 9, and files put together in the test: the description at the start and at the end, the first image of several, raw photos, wrong counts and offsets. `probe_parts` gives the same as `probe`.
+- **Memory:** see section 10.
 - **Limits:** with parallel jobs the limits hold; a job borrows only free threads, and not more than `max_job_threads`; permits are released after success, error, panic and cancellation; `Busy` for a full queue and for the timeout.
 - **Too large outputs:** a small and a heavy one with a low `max_job_memory`: the small one is made, the heavy one gets `TooLarge`. Outputs that fit alone but not together: the heaviest is left out, whatever their order. Nothing fits: the job fails without decoding.
 - **`fits`** agrees with `process` for one output, for every format, with and without transparency, just below and just above the limit.
 - **Fingerprint:** fixed expected values. Any changed setting changes it.
-- **Threads:** the same bytes with 1, 2 and 8 threads, for HEIC and for WebP with and without transparency.
-- **Real photos:** everything in `testdata/` (section 9) goes through every output format.
+- **Threads:** the same bytes with 1, 2 and 8 threads, for HEIC, for tiles, and for WebP with and without transparency.
+- **Real photos:** everything in `testdata/` (section 10) goes through every output format.
 
-## 8. Structure
+## 9. Structure
 
 ```
 src/
@@ -369,7 +441,11 @@ src/
   formats/
     mod.rs           Decoder and Encoder traits, list of formats, detect
     common.rs        shared by the formats of the `image` crate
-    jpeg.rs  png.rs  gif.rs  webp.rs  heic.rs
+    jpeg.rs  png.rs  gif.rs  webp.rs  heic.rs  tiff.rs
+  tiles/
+    mod.rs           levels
+    index.rs         the start of the file, reading and writing
+    encode.rs        cutting, halving, encoding
   transform/
     mod.rs           Transform trait
     orient.rs  srgb.rs  resize.rs  pad.rs  flatten.rs
@@ -379,6 +455,9 @@ benches/
   constants.rs       memory constants, size and quality of the output
 tests/
   memory.rs          real peak against the estimate
+  memory_tiles.rs    the same for tiles
+  memory_tiff.rs     the same for decoding TIFF
+  tiff.rs            what a TIFF can contain
   suite.rs           everything through the public API
 testdata/            real photos
 ```
@@ -387,7 +466,7 @@ testdata/            real photos
 
 ### Formats
 
-A format implements one trait or both: GIF and HEIC have only a decoder.
+A format implements one trait or both: GIF, HEIC and TIFF have only a decoder.
 
 ```rust
 trait Decoder: Sync {
@@ -431,7 +510,24 @@ trait Encoder: Sync {
 
 - Decoders return 8-bit RGB or RGBA. Grayscale, CMYK, palettes and 16 bits are converted inside the decoder.
 - `zune-heic` already applies the rotation stored in HEIC, so its orientation is always normal. EXIF orientation of HEIC is ignored, otherwise the image would be rotated twice.
+- A color profile above 16 MiB is ignored, as a damaged one: its size comes from the file, so a tiny picture could need any amount of memory. For TIFF, the size of the profile is also a part of the estimate.
 - The codec crates are used only inside their own file. Replacing one does not touch anything else.
+
+### TIFF
+
+| Supported | `UnsupportedFormat` |
+|---|---|
+| Gray, RGB, RGBA, CMYK, with 8 or 16 bits | Palette, Lab, 1 bit per pixel, 32 bits, floating point |
+| Not compressed, LZW, Deflate, PackBits, JPEG | ZSTD, which needs a C library, fax, and the old kind of JPEG |
+| BigTIFF. Strips and tiles, samples together or in planes | More samples than the picture needs, in files with LZW or a predictor |
+
+- Only the first image of the file, as with animations.
+- **Raw photos of cameras look like TIFF** (DNG, NEF, CR2), and their first image is often a small preview. So a file whose first image says that it is a preview (`NewSubfileType`), one with `DNGVersion`, and one with `CR` at byte 8 are refused.
+- **The description of the image is read here and not by the crate `tiff`.** `probe_parts` has only parts of the file, and what a file declares must be checked before something is allocated for it.
+- **Strips with JPEG are decoded with `zune-jpeg`.** The crate `tiff` does not convert YCbCr to RGB.
+- Strips are decoded right into the image, if they have the same samples. A file can be one single strip, and a separate buffer would double the memory.
+- The limits of the crate are set from the estimate. Its defaults refuse a 47-megapixel file that is not compressed and has one strip, exactly what scanners write.
+- CMYK is converted without its profile, as in JPEG.
 
 ### Transforms
 
@@ -467,7 +563,7 @@ trait Transform: Send + Sync {
 
 **Adding a watermark** takes one file in `transform/`, a field in `TransformConfig` and a line in `pipeline.rs`. **Adding a format** takes one file in `formats/` and a line in the list.
 
-## 9. Benchmarks
+## 10. Benchmarks
 
 Two benchmarks and one test share the same images.
 
@@ -538,9 +634,11 @@ The allocator sees only Rust memory. If a C library is ever used, its memory has
 
 For `noise` the peak must stay within 4 times the estimate.
 
+`memory_tiles.rs` and `memory_tiff.rs` do the same for tiles, and for TIFF with one strip, many strips and 16 bits.
+
 ### Access to internals
 
-`Decoder`, `Encoder` and `Transform` are private, but benchmarks and `tests/` see only the public API. A feature `internals`, off by default, exposes them in a `#[doc(hidden)]` module. The benchmarks and the memory test require this feature:
+`Decoder`, `Encoder` and `Transform` are private, but benchmarks and `tests/` see only the public API. A feature `internals`, off by default, exposes them in a `#[doc(hidden)]` module, together with a writer of TIFF files for tests, which `moxyd_core` uses too. The benchmarks, the memory tests and `tests/tiff.rs` require this feature:
 
 ```
 cargo test  -p moxyd_image --features internals
@@ -549,8 +647,9 @@ cargo bench -p moxyd_image --features internals
 
 Results worth keeping go to `BENCHMARKS.md`, with the date, machine and crate versions.
 
-## 10. Later
+## 11. Later
 
 - Every image in its own process, with a hard memory limit: [`PROCESSES_SPEC.md`](PROCESSES_SPEC.md).
 - **Watermarks**, step 7: image, position, opacity and size relative to the output. The caller passes the image as bytes, because this crate does not know about storage. Its content is part of the fingerprint.
 - AVIF output, animated images.
+- TIFF with 1 bit per pixel, as from scanners in black and white. Try real files before promising anything.

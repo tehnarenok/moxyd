@@ -10,19 +10,23 @@ mod formats;
 mod image;
 mod math;
 mod processor;
+mod tiles;
 mod transform;
 
 pub use config::{Aspect, Background, Fit, Limits, Position, Quality, TransformConfig};
 pub use error::{BoxError, Error, Result};
-pub use formats::{ImageInfo, OutputFormat, SourceFormat, detect, probe};
+pub use formats::{ImageInfo, OutputFormat, Probe, SourceFormat, detect, probe, probe_parts};
 pub use processor::{
     ImageProcessor, Job, Output, Place, Processed, ProcessedImage, fingerprint, plan,
 };
+pub use tiles::{Tile, TileIndex, Tiles};
 
-/// For the benchmarks and the memory test. Not part of the API.
+/// For benchmarks and tests, also of other crates. Not part of the API.
 #[cfg(feature = "internals")]
 #[doc(hidden)]
 pub mod internals {
+    pub mod tiff;
+
     pub use crate::{
         config::Target,
         formats::{Decoded, Decoder, Encoder, Header, Parallel, decoder, encoder},

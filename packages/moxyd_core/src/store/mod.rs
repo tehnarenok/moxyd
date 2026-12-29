@@ -7,7 +7,7 @@ use std::{future::Future, io, ops::RangeBounds, time::Duration};
 
 use bytes::Bytes;
 use futures::{Stream, StreamExt, TryStreamExt, stream::BoxStream};
-use moxyd_storage::{ObjectId, ObjectKey, Storage, TokenName, TokenUse};
+use moxyd_storage::{FileVersion, ObjectId, ObjectKey, ReadObject, Storage, TokenName, TokenUse};
 use tokio::time::timeout;
 
 use crate::error::{BoxError, Error, Result};
@@ -17,7 +17,7 @@ pub use faults::{Action, Faults, Op};
 
 pub struct Store {
     storage: Storage,
-    /// Longest read or write of one image file.
+    /// Longest read or write of one small image file, see `in_time`.
     limit: Duration,
     #[cfg(any(test, feature = "internals"))]
     pub faults: Faults,
@@ -28,7 +28,24 @@ pub struct StoredFile {
     pub size: u64,
     /// What `body` contains.
     pub range: std::ops::Range<u64>,
+    /// For `read_part`.
+    pub version: FileVersion,
     pub body: BoxStream<'static, Result<Bytes>>,
+}
+
+impl StoredFile {
+    fn new(key: &ObjectKey, file: ReadObject) -> Self {
+        let key = key.clone();
+        Self {
+            size: file.size,
+            range: file.range,
+            version: file.file,
+            body: file
+                .body
+                .map(move |bytes| bytes.map_err(|err| storage_failed(&key, err)))
+                .boxed(),
+        }
+    }
 }
 
 impl Store {
@@ -60,15 +77,28 @@ impl Store {
         #[cfg(any(test, feature = "internals"))]
         self.faults.answer().await;
         let file = file.map_err(|err| self.convert(key, err))?;
-        let key = key.clone();
-        Ok(StoredFile {
-            size: file.size,
-            range: file.range,
-            body: file
-                .body
-                .map(move |bytes| bytes.map_err(|err| storage_failed(&key, err)))
-                .boxed(),
-        })
+        Ok(StoredFile::new(key, file))
+    }
+
+    /// Another part of a file that `read` has opened. `None` if it is not there any
+    /// more, or not the same one.
+    pub async fn read_part(
+        &self,
+        key: &ObjectKey,
+        version: &FileVersion,
+        range: impl RangeBounds<u64>,
+    ) -> Result<Option<StoredFile>> {
+        #[cfg(any(test, feature = "internals"))]
+        self.faults
+            .call(Op::Read, Some(&key.part))
+            .await
+            .map_err(|err| self.failed(key, err))?;
+
+        match self.storage.read_part(version, range).await {
+            Ok(file) => Ok(Some(StoredFile::new(key, file))),
+            Err(moxyd_storage::Error::Replaced | moxyd_storage::Error::NotFound) => Ok(None),
+            Err(err) => Err(self.convert(key, err)),
+        }
     }
 
     /// See [`Storage::objects`].
@@ -137,13 +167,16 @@ impl Store {
         }
     }
 
-    /// For images, which hold memory in the meantime.
+    /// For images, which hold memory in the meantime. `size` is how much is read or
+    /// written: a large file gets more time, one second for every MiB.
     pub async fn in_time<T>(
         &self,
         key: &ObjectKey,
+        size: u64,
         work: impl Future<Output = Result<T>>,
     ) -> Result<T> {
-        timeout(self.limit, work).await.unwrap_or_else(|_| {
+        let limit = self.limit.saturating_add(Duration::from_secs(size >> 20));
+        timeout(limit, work).await.unwrap_or_else(|_| {
             let err = io::Error::new(io::ErrorKind::TimedOut, "the storage took too long");
             Err(self.failed(key, err))
         })

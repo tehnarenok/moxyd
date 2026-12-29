@@ -56,12 +56,7 @@ const TYPES: &[FileType] = &[
     image(SourceFormat::Gif, "gif", "image/gif", "gif"),
     image(SourceFormat::Webp, "webp", "image/webp", "webp"),
     image(SourceFormat::Heic, "heic", "image/heic", "heic"),
-    FileType {
-        name: "tiff",
-        mime: "image/tiff",
-        extension: "tif",
-        signature: Signature::Infer("tif"),
-    },
+    image(SourceFormat::Tiff, "tiff", "image/tiff", "tif"),
     file("avif", "image/avif"),
     file("bmp", "image/bmp"),
     file("psd", "image/vnd.adobe.photoshop"),
@@ -255,6 +250,9 @@ mod tests {
             (ftyp(b"heic"), Some("heic")),
             (ftyp(b"avif"), Some("avif")),
             (b"II*\0aaaaaaaa".to_vec(), Some("tiff")),
+            (b"MM\0+\0\x08\0\0".to_vec(), Some("tiff")),
+            // A raw photo of a camera.
+            (b"II*\0\x10\0\0\0CR\x02\0".to_vec(), None),
             (b"%PDF-1.7".to_vec(), Some("pdf")),
             (zip("a.txt", "text"), Some("zip")),
             (zip("word/document.xml", ""), Some("docx")),

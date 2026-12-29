@@ -162,7 +162,7 @@ impl Keyring {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Header {
     key_id: u32,
     salt: [u8; SALT_LEN],
@@ -307,6 +307,13 @@ impl Layout {
             size: body - chunks * TAG,
             chunks,
         })
+    }
+
+    /// How much to read of a file with an unknown size for its first `len`
+    /// plaintext bytes.
+    pub fn stored_start(len: u64) -> u64 {
+        let chunks = len.div_ceil(CHUNK_LEN as u64).max(1);
+        HEADER_LEN as u64 + chunks * SEALED_CHUNK_LEN as u64
     }
 
     /// Chunks needed for a plaintext range. Never empty: an empty range still

@@ -28,9 +28,14 @@ tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 uuid = { version = "1.29.0", features = ["v7"] }
 
 [dev-dependencies]
+moxyd_image = { path = "../moxyd_image", features = ["internals"] }
 tempfile = "3.27.0"
 tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread", "test-util"] }
 
 [[test]]
 name = "memory"
+required-features = ["internals"]
+
+[[test]]
+name = "memory_tiff"
 required-features = ["internals"]

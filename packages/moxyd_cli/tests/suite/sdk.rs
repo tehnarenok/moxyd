@@ -478,3 +478,40 @@ async fn moxyd_has_the_last_word() {
     let err = area.upload(files).send_bytes(PDF.into()).await.unwrap_err();
     assert!(matches!(err, Error::InvalidConfig(_)), "{err}");
 }
+
+/// A scan in tiles: what a page gets is enough to show it.
+#[tokio::test(flavor = "multi_thread")]
+async fn tiles_of_a_scan() {
+    const SCAN: &[u8] = include_bytes!("../../../moxyd_image/tests/fixtures/tiff/lzw_strips.tif");
+
+    let env = Env::with(&CONFIG.replace(
+        "      variants:\n",
+        "      max_size: { tiff: 100MiB, \"*\": 20MiB }\n      variants:\n        zoom: { tiles: 128, mode: default_sync, formats: { \"*\": [webp] } }\n",
+    ));
+    let server = env.serve();
+    let moxyd = sdk(&env, &server, |_| {});
+    let area = moxyd.bucket("family").unwrap().no_tenant().unwrap();
+
+    let uploaded = area.upload(MediaType::Images);
+    let uploaded = uploaded.send_bytes(SCAN.into()).await.unwrap();
+    assert_eq!(uploaded.content_type, "image/tiff");
+    let zoom = &uploaded.image.as_ref().unwrap().variants["zoom"];
+    let tiles = zoom.tiles.unwrap();
+    assert_eq!((tiles.size, tiles.max_zoom), (128, 0));
+    assert_eq!((tiles.width, tiles.height), (40, 24));
+
+    let json = serde_json::to_value(&uploaded).unwrap();
+    let template = uploaded.object.template().unwrap().signed(HOUR).unwrap();
+    let get = |name: &str| server.get(&template.replace("{variant}", name), "");
+    let answer = get("zoom.json");
+    assert_eq!(answer.status, 200);
+    let info: serde_json::Value = serde_json::from_slice(&answer.body).unwrap();
+    assert_eq!(info, json["variants"]["zoom"]);
+    let own = uploaded.object.tiles_info("zoom").unwrap();
+    let own = server.get(&own.signed(HOUR).unwrap(), "");
+    assert_eq!((own.status, own.body), (200, answer.body));
+    assert_eq!(get("zoom@0_0_0.webp").status, 200);
+    assert_eq!(get("zoom@1_0_0.webp").status, 404);
+    let tile = uploaded.object.variant("zoom@0_0_0.webp").unwrap();
+    assert_eq!(server.get(&tile.signed(HOUR).unwrap(), "").status, 200);
+}

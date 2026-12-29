@@ -97,6 +97,7 @@ fn outcome<T>(result: &Result<T>) -> &'static str {
         Err(
             Error::Body(_)
             | Error::RangeNotSatisfiable { .. }
+            | Error::Replaced
             | Error::ReservedContent
             | Error::InvalidKey(_)
             | Error::UnknownBucket,

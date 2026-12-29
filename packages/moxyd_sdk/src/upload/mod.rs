@@ -13,7 +13,7 @@ use reqwest::{Method, RequestBuilder, header::CONTENT_LENGTH};
 use tokio::time::{Instant, sleep, timeout_at};
 use tracing::{Instrument, debug, warn};
 
-pub use answer::{Uploaded, UploadedImage};
+pub use answer::{Tiles, Uploaded, UploadedImage, UploadedVariant};
 
 use crate::{
     Area,

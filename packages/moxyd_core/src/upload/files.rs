@@ -1,4 +1,3 @@
-use bytes::BytesMut;
 use futures::{StreamExt, stream};
 use moxyd_storage::{ObjectId, Part, TokenName};
 
@@ -26,19 +25,14 @@ impl Inner {
         let permit = self.file_uploads.try_acquire();
         let _permit = permit.map_err(|_| Error::busy("limits.file_uploads"))?;
 
-        let mut head = BytesMut::new();
-        while head.len() < HEAD_LEN
-            && let Some(bytes) = input.next().await?
-        {
-            head.extend_from_slice(&bytes);
-        }
+        let head = input.head(|_| false).await?;
         let file = types::detect(&head[..head.len().min(HEAD_LEN)]);
         if !is_allowed(files, file) {
             return Err(Error::TypeNotAllowed);
         }
         let content_type = file.map_or(types::UNKNOWN, |file| file.mime);
 
-        let body = stream::iter([Ok(head.freeze())]).chain(input.rest());
+        let body = stream::iter([Ok(head)]).chain(input.rest());
         self.store.write(&key(&object, Part::Orig), body).await?;
 
         let (size, hash) = input.finish();

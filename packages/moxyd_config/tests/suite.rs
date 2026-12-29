@@ -3,8 +3,8 @@ use std::{collections::HashMap, time::Duration};
 use moxyd_auth::{MaxLifetime, Op, PublicUrl, Rule, Verifier};
 use moxyd_config::{Config, Error};
 use moxyd_core::{
-    Access, Bucket, CoreLimits, Files, Images, Mode, Parameter, Tenant, Unknown, Variant,
-    Visibility,
+    Access, Bucket, CoreLimits, Files, Images, Mode, Parameter, SourceLimit, Tenant, Unknown,
+    Variant, Visibility,
 };
 use moxyd_image::{
     Fit, ImageProcessor, Limits, Output, OutputFormat, SourceFormat, TransformConfig,
@@ -109,6 +109,7 @@ fn output(transform: &TransformConfig, format: OutputFormat, quality: Option<u8>
         transform: transform.clone(),
         format,
         quality,
+        tiles: None,
     }
 }
 
@@ -143,8 +144,8 @@ fn full_example() {
             unknown: Unknown::Deny,
         }),
         images: Some(Images {
-            max_size: 20 << 20,
-            max_pixels: 50_000_000,
+            max_size: (20 << 20).into(),
+            max_pixels: 50_000_000.into(),
             variants: map([
                 (
                     "small",
@@ -295,8 +296,8 @@ fn minimal_example() {
             unknown: Unknown::Allow,
         }),
         images: Some(Images {
-            max_size: 20 << 20,
-            max_pixels: 50_000_000,
+            max_size: (20 << 20).into(),
+            max_pixels: 50_000_000.into(),
             variants: map([(
                 "preview",
                 Variant {
@@ -572,18 +573,32 @@ fn formats() {
     // In the order of `SourceFormat::ALL`.
     assert_eq!(
         outputs("'*': [webp, jpeg], png: [png], heic: [jpeg]"),
-        [rest.clone(), vec![Png], rest.clone(), rest, vec![Jpeg]]
+        [
+            rest.clone(),
+            vec![Png],
+            rest.clone(),
+            rest.clone(),
+            vec![Jpeg],
+            rest
+        ]
     );
     assert_eq!(
-        outputs("jpeg: [jpeg], png: [png], gif: [png], webp: [webp], heic: [jpeg]"),
-        [vec![Jpeg], vec![Png], vec![Png], vec![Webp], vec![Jpeg]]
+        outputs("jpeg: [jpeg], png: [png], gif: [png], webp: [webp], heic: [jpeg], tiff: [webp]"),
+        [
+            vec![Jpeg],
+            vec![Png],
+            vec![Png],
+            vec![Webp],
+            vec![Jpeg],
+            vec![Webp]
+        ]
     );
 
     let path = "buckets.b.images.variants.v.formats";
     for (formats, problem) in [
         (
             "png: [png], gif: [png]",
-            format!("{path}: nothing for `jpeg`, `webp`, `heic`, add them or `\"*\"`"),
+            format!("{path}: nothing for `jpeg`, `webp`, `heic`, `tiff`, add them or `\"*\"`"),
         ),
         (
             "'*': []",
@@ -603,6 +618,109 @@ fn formats() {
     }
     let svg = variant_config("", "formats: { '*': [jpeg], svg: [png] }");
     assert!(problems(&svg)[0].contains("unknown variant `svg`"));
+}
+
+#[test]
+fn limits_of_images() {
+    let limits = |settings: &str| {
+        let text = bucket_with(
+            &format!("images: {{ enabled: true, serve_orig: true, {settings} }}"),
+            "",
+        );
+        let config = parse(&text).unwrap();
+        let images = config.core.buckets["b"].images.clone().unwrap();
+        (images.max_size, images.max_pixels)
+    };
+    let (size, pixels) = (20 << 20, 50_000_000);
+    let png = |png, others| {
+        SourceLimit::new(move |format| match format {
+            SourceFormat::Png => png,
+            _ => others,
+        })
+    };
+    for (settings, expected) in [
+        ("", (size.into(), pixels.into())),
+        ("max_size: 1KiB, max_pixels: 5", (1024.into(), 5.into())),
+        // What is not listed is `*`, or else the default.
+        (
+            "max_size: { png: 1KiB, '*': 7 }, max_pixels: { png: 5 }",
+            (png(1024, 7), png(5, pixels)),
+        ),
+        (
+            "max_size: { png: 1KiB }, max_pixels: { '*': 5 }",
+            (png(1024, size), 5.into()),
+        ),
+    ] {
+        assert_eq!(limits(settings), expected, "{settings}");
+    }
+
+    for (settings, problem) in [
+        (
+            "max_size: { png: 0, '*': 1 }",
+            "buckets.b.images.max_size.png: must be above 0",
+        ),
+        (
+            "max_pixels: { '*': 0 }",
+            "buckets.b.images.max_pixels.*: must be above 0",
+        ),
+        (
+            "max_size: { png: 1MB }",
+            "buckets.b.images.max_size.png: invalid value: string \"1MB\", \
+             expected a size such as `512MiB`, or a number of bytes",
+        ),
+        (
+            "max_pixels: { png: 1M }",
+            "buckets.b.images.max_pixels.png: invalid type: string \"1M\", \
+             expected a non-negative whole number",
+        ),
+        (
+            "max_size: true",
+            "buckets.b.images.max_size: invalid type: boolean `true`, \
+             expected a size such as `512MiB`, or one for each format",
+        ),
+    ] {
+        let text = format!("images: {{ enabled: true, serve_orig: true, {settings} }}");
+        assert_eq!(problems(&bucket_with(&text, "")), [problem], "{settings}");
+    }
+    let svg = "images: { enabled: true, max_size: { svg: 1 } }";
+    assert!(problems(&bucket_with(svg, ""))[0].contains("unknown variant `svg`"));
+}
+
+#[test]
+fn tiles() {
+    let formats = "formats: { '*': [webp, jpeg] }";
+    let config = variant_config("", &format!("tiles: 512, width: 8000, {formats}"));
+    let config = parse(&config).unwrap();
+    for output in variant_of(&config).outputs.values().flatten() {
+        assert_eq!(output.tiles, Some(512));
+        assert_eq!(output.transform.width, Some(8000));
+        assert_eq!(output.quality, output.format.default_quality());
+    }
+
+    for (settings, problem) in [
+        ("tiles: 100", "`tiles` must be from 128 to 1024, not 100"),
+        ("tiles: 1025", "`tiles` must be from 128 to 1024, not 1025"),
+        (
+            "tiles: 512, width: 800, aspect: '1:1'",
+            "`aspect` cannot be used together with `tiles`",
+        ),
+        (
+            "tiles: 512, width: 800, height: 800, fit: inside",
+            "`fit` cannot be used together with `tiles`",
+        ),
+        (
+            "position: top, width: 800, height: 800, tiles: 512",
+            "`position` cannot be used together with `tiles`",
+        ),
+        (
+            "tiles: 512, width: 800, enlarge: false",
+            "`enlarge` cannot be used together with `tiles`",
+        ),
+    ] {
+        let config = variant_config("", &format!("{settings}, {formats}"));
+        let expected = format!("buckets.b.images.variants.v: invalid image config: {problem}");
+        assert_eq!(problems(&config), [expected], "{settings}");
+    }
 }
 
 /// Copies the tree and changes one value in it.
@@ -667,6 +785,11 @@ fn every_option() -> Value {
          enlarge: true, mode: sync, formats: { '*': [jpeg] } }",
     )
     .unwrap();
+    bucket["images"]["variants"]["zoom"] =
+        yaml_serde::from_str("{ tiles: 512, width: 8000, mode: lazy, formats: { '*': [webp] } }")
+            .unwrap();
+    bucket["images"]["max_size"] = yaml_serde::from_str("{ png: 30MiB, '*': 10MiB }").unwrap();
+    bucket["images"]["max_pixels"] = yaml_serde::from_str("{ png: 1000 }").unwrap();
     parse(&yaml_serde::to_string(&tree).unwrap()).unwrap();
     tree
 }

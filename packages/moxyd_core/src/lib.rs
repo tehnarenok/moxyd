@@ -23,7 +23,7 @@ use std::{collections::HashSet, fmt, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use futures::{Stream, stream::BoxStream};
-use moxyd_image::ImageProcessor;
+use moxyd_image::{ImageProcessor, SourceFormat};
 use moxyd_storage::Storage;
 use moxyd_types::{metric, metrics::Counted};
 use tokio::sync::{Semaphore, oneshot};
@@ -31,8 +31,8 @@ use tracing::{Instrument, field::Empty, info_span};
 
 pub use access::{Credentials, GrantedBy};
 pub use config::{
-    Access, Bucket, CoreConfig, CoreLimits, Files, Images, Mode, Parameter, Tenant, Unknown,
-    Variant, Visibility,
+    Access, Bucket, CoreConfig, CoreLimits, Files, Images, Mode, Parameter, SourceLimit, Tenant,
+    Unknown, Variant, Visibility,
 };
 pub use error::{BoxError, Error, Result};
 pub use moxyd_auth::{ObjectPath, UploadPath, UrlName};
@@ -40,7 +40,7 @@ pub use moxyd_image::OutputFormat;
 pub use moxyd_storage::{MediaType, ObjectId};
 pub use original::Original;
 pub use read::{Found, Read};
-pub use upload::{MediaInfo, Unread, Uploaded, UploadedVariant};
+pub use upload::{MediaInfo, TilesInfo, Unread, Uploaded, UploadedVariant};
 
 use access::Rules;
 use clock::Clock;
@@ -97,8 +97,15 @@ impl Core {
             let Some(images) = &bucket.images else {
                 continue;
             };
-            for memory in [&upload_memory, &source_memory] {
-                if !memory.can_hold(images.max_size) {
+            // A TIFF is not collected in memory when it is uploaded.
+            let collected = images.max_size.iter();
+            let collected = collected.filter(|(format, _)| *format != SourceFormat::Tiff);
+            let collected = collected.map(|(_, size)| size).max().unwrap_or(0);
+            for (memory, size) in [
+                (&upload_memory, collected),
+                (&source_memory, images.max_size.largest()),
+            ] {
+                if !memory.can_hold(size) {
                     return Err(Error::InvalidConfig(format!(
                         "bucket {name:?}: `images.max_size` must not be above `{}`",
                         memory.name

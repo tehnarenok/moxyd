@@ -163,8 +163,11 @@ impl Object {
     pub fn id(&self) -> Uuid;
     /// With `{variant}`, which the page replaces.
     pub fn template(&self) -> Result<Url>;
-    /// `small` or `small.webp`.
+    /// `small`, `small.webp` or a tile, `zoom@2_1_0.webp`.
     pub fn variant(&self, name: &str) -> Result<Url>;
+    /// `zoom.json`, for a viewer. 404 if the variant has no tiles: the config of
+    /// the SDK does not say it.
+    pub fn tiles_info(&self, name: &str) -> Result<Url>;
     pub fn orig(&self) -> Result<Url>;
     pub async fn exists(&self) -> Result<bool>;
 }
@@ -189,6 +192,7 @@ Everything that moxyd would refuse, as far as the config knows it:
 | `cookie` | No `read` in one of the places, lifetime, see section 4 |
 | `object` | The media type is not enabled |
 | `variant` | No such variant or format. Files have none |
+| `tiles_info` | No such variant. Files have none |
 | `orig` | An image without `serve_orig` |
 | `exists` | None of `read`, `read_url`, `write` and `write_many` here, if the place is private |
 | `signed` | No `read_url` here, lifetime. Signed URLs are rounded up by one hour, this counts too |
@@ -256,8 +260,16 @@ pub struct Uploaded {
     pub object: Object,
     pub content_type: String,             // detected by moxyd
     pub size: u64,
-    pub image: Option<UploadedImage>,     // width, height, variants with their formats
+    pub image: Option<UploadedImage>,     // width, height, variants
 }
+
+pub struct UploadedVariant {
+    pub formats: Vec<String>,
+    /// What a viewer has to know. `None` if it is one image.
+    pub tiles: Option<Tiles>,
+}
+
+pub struct Tiles { pub size: u32, pub max_zoom: u32, pub width: u32, pub height: u32 }
 ```
 
 **The stream**
@@ -365,6 +377,7 @@ Those with the real binary are in `moxyd_cli`, `tests/suite/sdk.rs`, because Car
 
 - **Against the real binary,** with a config from `moxyd config sdk`: every URL, token and cookie that the SDK makes is accepted. What the table of checks refuses, moxyd refuses too, tried with a config that was changed by hand.
 - **Avatar:** the example of section 1 from the beginning to the end, also with the id and the template of another user.
+- **Tiles:** a scan with a viewer: the answer of the upload, `zoom.json`, and tiles with the signature of the template.
 - **Cookies:** paths and domains for one and several places, with and without `with_moxyd`, with a path in `base`. A cookie jar, not a comparison of text. `remove_cookie` removes it.
 - **Config:** the example of section 2. Unknown fields, unknown `version`, a hand-written minimal one.
 - **`exists`:** 200, 404, 401, 500, a redirect, no answer.

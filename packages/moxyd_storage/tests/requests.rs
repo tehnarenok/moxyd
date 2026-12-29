@@ -11,8 +11,8 @@ use std::{
 use bytes::Bytes;
 use futures::{TryStreamExt, stream};
 use moxyd_storage::{
-    BackendConfig, BucketConfig, EncryptionConfig, EncryptionKey, Error, FsConfig, MediaType,
-    ObjectId, ObjectKey, Part, Result, S3Config, SecretKey, Storage, StorageConfig,
+    BackendConfig, BucketConfig, EncryptionConfig, EncryptionKey, Error, FileVersion, FsConfig,
+    MediaType, ObjectId, ObjectKey, Part, Result, S3Config, SecretKey, Storage, StorageConfig,
 };
 use tempfile::TempDir;
 use tokio::{
@@ -145,6 +145,9 @@ fn respond(
             let (start, end) = range["bytes=".len()..].split_once('-').unwrap();
             let start: usize = start.parse().unwrap();
             let end = end.parse().map_or(size, |last: usize| size.min(last + 1));
+            if start >= size {
+                return refuse("416 Range Not Satisfiable");
+            }
             body = body[start..end].to_vec();
             format!(
                 "206 Partial Content\r\nContent-Range: bytes {start}-{}/{size}",
@@ -257,6 +260,94 @@ async fn a_range_needs_the_size_first() {
         let pinned =
             |request: &String| request.starts_with("GET bytes=") && request.ends_with("\"1\"");
         assert!(requests[1..].iter().all(pinned), "{requests:?}");
+    }
+}
+
+async fn read_range(server: &Server, key: &ObjectKey, end: u64) -> (Vec<u8>, FileVersion) {
+    let file = server.storage.read(key, ..end).await.unwrap();
+    let body: Vec<Bytes> = file.body.try_collect().await.unwrap();
+    (body.concat(), file.file)
+}
+
+/// The answer tells the size and the version.
+#[tokio::test]
+async fn the_start_of_a_file_takes_one_request() {
+    for bucket in BUCKETS {
+        for size in [1, 100, 65_535, 65_536, 65_537, SIZE] {
+            let (key, content) = (key(bucket), content(size));
+            let server = Server::with_file(stored(&key, &content).await).await;
+            for end in [1, 10, 65_536, 65_537, SIZE + 1, usize::MAX] {
+                let expected = &content[..end.min(size)];
+                let (body, _) = read_range(&server, &key, end as u64).await;
+                assert!(body == expected, "{bucket}, {end} of {size} bytes");
+                let requests = std::mem::take(&mut server.state.lock().unwrap().requests);
+                assert_eq!(requests.len(), 1, "{bucket}, {end} of {size}: {requests:?}");
+                assert!(requests[0].starts_with("GET"), "{requests:?}");
+            }
+        }
+
+        // S3 refuses every range of an empty file.
+        let key = key(bucket);
+        let server = Server::with_file(stored(&key, b"").await).await;
+        let empty = server.storage.read(&key, ..10).await;
+        assert!(matches!(empty, Err(Error::RangeNotSatisfiable { size: 0 })));
+
+        let server = Server::start(State::default()).await;
+        let missing = server.storage.read(&key, ..10).await;
+        assert!(matches!(missing, Err(Error::NotFound)));
+        assert_eq!(server.requests().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_broken_start_is_continued() {
+    for bucket in BUCKETS {
+        for (size, end) in [(SIZE, 100_000), (50_000, 65_536)] {
+            let (key, content) = (key(bucket), content(size));
+            let server = Server::with_file(stored(&key, &content).await).await;
+            server.state.lock().unwrap().faults = [Fault::Cut(20_000)].into();
+            let (body, _) = read_range(&server, &key, end as u64).await;
+            assert!(body == content[..end.min(size)], "{bucket}");
+            let requests = server.requests();
+            assert_eq!(requests.len(), 2, "{requests:?}");
+            assert!(requests[1].starts_with("GET bytes=20000-"), "{requests:?}");
+            assert!(requests[1].ends_with("\"1\""), "{requests:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn another_part_takes_one_request() {
+    for bucket in BUCKETS {
+        let (key, old, new) = (key(bucket), content(SIZE), vec![7; SIZE]);
+        let server = Server::with_file(stored(&key, &old).await).await;
+        let (_, file) = read_range(&server, &key, 65_536).await;
+        for range in [0..10, 100..150_000, 150_000..150_010, 199_999..SIZE] {
+            let stored = range.start as u64..range.end as u64;
+            let part = server
+                .storage
+                .read_part(&file, stored.clone())
+                .await
+                .unwrap();
+            assert_eq!((part.size, part.range), (SIZE as u64, stored));
+            let body: Vec<Bytes> = part.body.try_collect().await.unwrap();
+            assert!(body.concat() == old[range]);
+        }
+        let requests = server.requests();
+        assert_eq!(requests.len(), 5, "{requests:?}");
+        let pinned =
+            |request: &String| request.starts_with("GET bytes=") && request.ends_with("\"1\"");
+        assert!(requests[1..].iter().all(pinned), "{requests:?}");
+
+        let beyond = server.storage.read_part(&file, SIZE as u64..).await;
+        assert!(matches!(beyond, Err(Error::RangeNotSatisfiable { .. })));
+
+        server.state.lock().unwrap().file = Some((stored(&key, &new).await, 2));
+        let replaced = server.storage.read_part(&file, 0..10).await;
+        assert!(matches!(replaced, Err(Error::Replaced)), "{replaced:?}");
+        server.state.lock().unwrap().file = None;
+        let missing = server.storage.read_part(&file, 0..10).await;
+        assert!(matches!(missing, Err(Error::NotFound)));
     }
 }
 

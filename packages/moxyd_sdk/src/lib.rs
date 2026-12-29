@@ -50,7 +50,7 @@ pub use moxyd_auth::{Op, PublicUrl, Secret};
 pub use moxyd_types::MediaType;
 pub use object::{Object, Url};
 #[cfg(feature = "client")]
-pub use upload::{Upload, Uploaded, UploadedImage};
+pub use upload::{Tiles, Upload, Uploaded, UploadedImage, UploadedVariant};
 pub use uuid::Uuid;
 
 /// Cheap to clone.

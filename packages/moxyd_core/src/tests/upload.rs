@@ -74,6 +74,7 @@ async fn images() {
     let variant = |name: &str| UploadedVariant {
         name: name.into(),
         formats: vec![Webp, Png],
+        tiles: None,
     };
     let info = MediaInfo::Image {
         width: 60,
@@ -145,6 +146,8 @@ async fn limits_to_the_byte() {
     let size = image.len() as u64;
     let mut large_file = Vec::from("text");
     large_file.resize(MAX_FILE as usize + 1, 0);
+    let mut large_image = image.clone();
+    large_image.resize(MAX_IMAGE as usize + 1, 0);
 
     let upload = |media, data: Vec<u8>, announced: bool, token: Option<u64>| {
         let area = area(USER, media);
@@ -169,7 +172,7 @@ async fn limits_to_the_byte() {
             // It cannot raise it.
             (MediaType::Files, large_file.clone(), Some(u64::MAX)),
             (MediaType::Files, large_file.clone(), None),
-            (MediaType::Images, vec![0; MAX_IMAGE as usize + 1], None),
+            (MediaType::Images, large_image.clone(), None),
         ] {
             let result = upload(media, data, announced, limit).await;
             assert!(matches!(result, Err(Error::TooLarge)), "{result:?}");
@@ -301,6 +304,7 @@ async fn formats_that_do_not_fit_are_not_promised() {
     let variant = |name: &str, formats: &[OutputFormat]| UploadedVariant {
         name: name.into(),
         formats: formats.into(),
+        tiles: None,
     };
     assert_eq!(
         variants,
@@ -480,7 +484,7 @@ async fn an_unknown_size_needs_no_more_memory() {
         let limit = 1000 << 10;
         config.limits.upload_memory = limit;
         let images = config.buckets.get_mut(BUCKET).unwrap().images.as_mut();
-        images.unwrap().max_size = limit;
+        images.unwrap().max_size = limit.into();
     });
     let area = area(USER, MediaType::Images);
     let image = png(1000, 900);
@@ -497,7 +501,9 @@ async fn uploads_do_not_take_the_memory_of_reading() {
     let images = area(USER, MediaType::Images);
     let object = env.upload(&images, png(50, 50)).await.unwrap().object;
     let slow = || {
-        let start = stream::iter([Ok(Bytes::from_static(b"abc"))]);
+        // Enough to see that it is an image.
+        let start = Bytes::from(png(50, 50)).slice(..100);
+        let start = stream::iter([Ok(start)]);
         start.chain(stream::pending())
     };
     let uploads = futures::future::join_all(

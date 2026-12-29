@@ -53,6 +53,9 @@ pub struct Output {
     /// Resolved by the caller. The default of the format when absent; PNG must
     /// not have one.
     pub quality: Option<u8>,
+    /// Side of a tile. The result is then one file with all tiles of the image,
+    /// see [`TileIndex`](crate::TileIndex), and `format` is the one of a tile.
+    pub tiles: Option<u32>,
 }
 
 pub struct Processed {
@@ -70,6 +73,7 @@ pub struct Processed {
 pub struct ProcessedImage {
     /// Position in `outputs`.
     pub index: usize,
+    /// With tiles, the size of the largest level.
     pub width: u32,
     pub height: u32,
     pub size: u64,
@@ -148,12 +152,12 @@ trait Budget {
     fn shrink_memory(&mut self, needed: u64);
 
     /// Gives a result its own part of the memory, which is returned when the
-    /// last copy of the bytes is dropped, however long that takes. `rest` is
+    /// last piece of it is dropped, however long that takes. `rest` is
     /// what the job itself still uses.
     ///
     /// A result can be larger than estimated. It then gets more memory if some
     /// is free, and fails with `Busy` if not: waiting for it could block forever.
-    fn attach(&mut self, bytes: Vec<u8>, rest: u64) -> Result<Bytes>;
+    fn attach(&mut self, pieces: Vec<Vec<u8>>, rest: u64) -> Result<Vec<Bytes>>;
 }
 
 impl Budget for Permits {
@@ -162,8 +166,8 @@ impl Budget for Permits {
         drop(self.memory.split(unused));
     }
 
-    fn attach(&mut self, bytes: Vec<u8>, rest: u64) -> Result<Bytes> {
-        let own = units(bytes.capacity() as u64);
+    fn attach(&mut self, pieces: Vec<Vec<u8>>, rest: u64) -> Result<Vec<Bytes>> {
+        let own = units(pieces.iter().map(|piece| piece.capacity() as u64).sum());
         let missing = own
             .saturating_add(units(rest))
             .saturating_sub(self.memory.num_permits());
@@ -173,10 +177,14 @@ impl Budget for Permits {
             let more = semaphore.try_acquire_many_owned(missing);
             self.memory.merge(more.map_err(|_| Error::Busy)?);
         }
-        Ok(Bytes::from_owner(Held {
-            bytes,
-            _memory: self.memory.split(own),
-        }))
+        let memory = Arc::new(self.memory.split(own));
+        let hold = |bytes| {
+            Bytes::from_owner(Held {
+                bytes,
+                _memory: memory.clone(),
+            })
+        };
+        Ok(pieces.into_iter().map(hold).collect())
     }
 }
 
@@ -185,11 +193,11 @@ fn units(bytes: u64) -> usize {
     usize::try_from(bytes.div_ceil(MEMORY_UNIT)).unwrap_or(usize::MAX)
 }
 
-/// A result together with its memory permit. Fields are dropped in this order,
-/// so the permit is never released before the memory.
+/// A piece of a result together with the memory permit of the whole. Fields are
+/// dropped in this order, so the permit is never released before the memory.
 struct Held {
     bytes: Vec<u8>,
-    _memory: Option<OwnedSemaphorePermit>,
+    _memory: Arc<Option<OwnedSemaphorePermit>>,
 }
 
 impl AsRef<[u8]> for Held {
@@ -648,9 +656,9 @@ impl Work {
                 continue;
             };
 
-            let result = encode(pipeline, image, &threads).and_then(|mut bytes| {
-                bytes.shrink_to_fit();
-                let size = bytes.len() as u64;
+            let result = encode(pipeline, image, &threads).and_then(|mut pieces| {
+                pieces.iter_mut().for_each(Vec::shrink_to_fit);
+                let size = pieces.iter().map(|piece| piece.len() as u64).sum();
                 let (width, height) = image.shape().size();
 
                 // The pictures are still there, and other outputs may follow.
@@ -670,7 +678,7 @@ impl Work {
                     width,
                     height,
                     size,
-                    body: stream::iter([Ok(permits.attach(bytes, rest)?)]).boxed(),
+                    body: stream::iter(permits.attach(pieces, rest)?.into_iter().map(Ok)).boxed(),
                 })
             });
             let _ = results.send(result);
@@ -679,7 +687,7 @@ impl Work {
 }
 
 /// With a span and a metric.
-fn encode(pipeline: &Pipeline, image: &Image, threads: &Threads) -> Result<Vec<u8>> {
+fn encode(pipeline: &Pipeline, image: &Image, threads: &Threads) -> Result<Vec<Vec<u8>>> {
     let format = pipeline.format().name();
     let (width, height) = image.shape().size();
     let span = info_span!(
@@ -687,6 +695,9 @@ fn encode(pipeline: &Pipeline, image: &Image, threads: &Threads) -> Result<Vec<u
         format,
         width = i64::from(width),
         height = i64::from(height),
+        tiles = pipeline
+            .tiles(image.shape())
+            .map(|tiles| tiles.count() as i64),
         threads = Empty,
         size = Empty,
     )
@@ -698,7 +709,8 @@ fn encode(pipeline: &Pipeline, image: &Image, threads: &Threads) -> Result<Vec<u
     });
 
     let duration_ms = millis(begin.elapsed());
-    let size = result.as_ref().ok().map(|bytes| bytes.len() as i64);
+    let size = result.as_ref().ok();
+    let size = size.map(|pieces| pieces.iter().map(Vec::len).sum::<usize>() as i64);
     span.record("size", size);
     debug!(format, width, height, size, duration_ms, "encoded an image");
     metric!(histogram.moxyd.image.encode_ms = duration_ms, format);

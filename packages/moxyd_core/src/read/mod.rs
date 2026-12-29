@@ -1,6 +1,7 @@
 //! From an allowed request to a stream.
 
 mod choice;
+mod tiles;
 
 use std::{
     fmt,
@@ -17,14 +18,16 @@ use futures::{
     stream::{self, BoxStream},
 };
 use moxyd_storage::{MediaType, ObjectId, ObjectKey, Part};
-use moxyd_types::{ORIG_NAME, metric};
+use moxyd_types::{ORIG_NAME, Tile, metric};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 pub use self::choice::{Candidate, Choices, Wanted};
+use self::tiles::StoredTile;
 use crate::{
     Inner,
     access::GrantedBy,
+    config::SourceLimit,
     error::{Error, Result},
     generate::{Generation, Outcome},
     meta::Meta,
@@ -45,7 +48,12 @@ pub struct Found {
 #[derive(Debug)]
 pub enum Content {
     Orig,
-    Variant { wanted: Wanted, max_pixels: u64 },
+    Variant {
+        wanted: Wanted,
+        max_pixels: SourceLimit,
+    },
+    /// What a viewer has to know about the tiles of a variant, as JSON.
+    TilesInfo(Arc<Choices>),
 }
 
 pub struct Read {
@@ -75,7 +83,9 @@ impl Found {
             Content::Orig => Some(etag(object.id, ORIG_NAME)),
             Content::Variant { wanted, .. } => wanted
                 .known()
-                .map(|candidate| etag(object.id, &candidate.file)),
+                .map(|candidate| etag_of(object.id, &candidate, wanted)),
+            // Depends on the image and on the limits.
+            Content::TilesInfo(_) => None,
         };
         Self {
             inner,
@@ -102,8 +112,8 @@ impl Found {
         self.expires_at
     }
 
-    /// Resolves when the headers are known. Variants ignore `range` and are
-    /// always returned whole. A missing one is generated.
+    /// Resolves when the headers are known. Variants and tiles ignore `range` and
+    /// are always returned whole. A missing one is generated.
     pub async fn read(self, range: impl RangeBounds<u64>) -> Result<Read> {
         let Self {
             inner,
@@ -116,6 +126,7 @@ impl Found {
             Content::Variant { wanted, max_pixels } => {
                 inner.read_variant(object, wanted, max_pixels).await
             }
+            Content::TilesInfo(choices) => inner.read_tiles_info(object, &choices).await,
         }
     }
 }
@@ -142,7 +153,7 @@ impl Inner {
         self: &Arc<Self>,
         object: ObjectId,
         wanted: Wanted,
-        max_pixels: u64,
+        max_pixels: SourceLimit,
     ) -> Result<Read> {
         let (bucket, variant) = (object.bucket.clone(), wanted.choices.name.clone());
         let count = |source: &'static str| {
@@ -170,7 +181,7 @@ impl Inner {
             let found = |size, body| {
                 let file = types::of_output(candidate.output.format);
                 Read {
-                    etag: etag(object.id, &candidate.file),
+                    etag: etag_of(object.id, &candidate, &wanted),
                     content_type: file.mime.into(),
                     media: object.media,
                     extension: Some(file.extension),
@@ -180,28 +191,40 @@ impl Inner {
                 }
             };
 
-            let key = key(&object, Part::Variant(candidate.file.clone()));
-            match self.store.read(&key, ..).await {
-                Ok(file) => {
-                    count("storage");
-                    return Ok(found(file.size, file.body));
-                }
-                Err(Error::NotFound) => {}
-                Err(err) => return Err(err),
-            }
-
-            let generation = Generation {
-                object: object.clone(),
-                candidate: candidate.clone(),
-                choices: wanted.choices.clone(),
-                max_pixels,
-                meta: meta.take(),
+            // A viewer asks for many tiles of the same file at once.
+            let running = match wanted.tile {
+                Some(_) => self.wait_if_running(&object, &candidate.file).await,
+                None => None,
             };
-            match self.generate(generation).await? {
+            let outcome = match running {
+                Some(outcome) => outcome?,
+                None => {
+                    let key = key(&object, Part::Variant(candidate.file.clone()));
+                    if let Some((size, body)) = self.read_stored(&key, wanted.tile).await? {
+                        count("storage");
+                        return Ok(found(size, body));
+                    }
+                    let generation = Generation {
+                        object: object.clone(),
+                        candidate: candidate.clone(),
+                        choices: wanted.choices.clone(),
+                        max_pixels,
+                        meta: meta.take(),
+                    };
+                    self.generate(generation).await?
+                }
+            };
+            match outcome {
                 Outcome::Image(image) => {
+                    let (size, body) = match wanted.tile {
+                        Some(tile) => image.tile(tile)?,
+                        None => {
+                            let body = stream::iter(image.chunks.into_iter().map(Ok));
+                            (image.size, body.boxed())
+                        }
+                    };
                     count("made");
-                    let body = stream::iter(image.chunks.into_iter().map(Ok)).boxed();
-                    return Ok(found(image.size, body));
+                    return Ok(found(size, body));
                 }
                 Outcome::Unfit(loaded) => {
                     candidate = self.choose(&object, &wanted, &loaded)?;
@@ -210,6 +233,36 @@ impl Inner {
                 Outcome::Stored => {}
             }
         }
+    }
+
+    /// The whole file or one tile of it, and its size. `None` if there is no file.
+    async fn read_stored(&self, key: &ObjectKey, tile: Option<Tile>) -> Result<Option<StoredTile>> {
+        if let Some(tile) = tile {
+            return self.store.read_tile(key, tile).await;
+        }
+        match self.store.read(key, ..).await {
+            Ok(file) => Ok(Some((file.size, file.body))),
+            Err(Error::NotFound) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// The same as in the answer of the upload. Reads only `_meta`.
+    async fn read_tiles_info(&self, object: ObjectId, choices: &Choices) -> Result<Read> {
+        let meta = self.store.load_meta(&object).await?;
+        let image = meta.image().ok_or_else(|| self.not_an_image(&object))?;
+        let variant = self.describe(choices, &image).ok_or(Error::NotFound)?;
+        let json = variant.to_json();
+        let size = json.len() as u64;
+        Ok(Read {
+            etag: etag(object.id, &String::from_utf8_lossy(&json)),
+            content_type: "application/json".into(),
+            media: object.media,
+            extension: Some("json"),
+            size,
+            range: 0..size,
+            body: stream::iter([Ok(json)]).boxed(),
+        })
     }
 
     fn choose(&self, object: &ObjectId, wanted: &Wanted, meta: &Meta) -> Result<Arc<Candidate>> {
@@ -238,6 +291,13 @@ pub fn key(object: &ObjectId, part: Part) -> ObjectKey {
 fn etag(id: Uuid, file: &str) -> String {
     let hash = Sha256::digest(format!("{}/{file}", id.hyphenated()));
     URL_SAFE_NO_PAD.encode(&hash[..16])
+}
+
+fn etag_of(id: Uuid, candidate: &Candidate, wanted: &Wanted) -> String {
+    match wanted.tile {
+        Some(tile) => etag(id, &format!("{}/{tile}", candidate.file)),
+        None => etag(id, &candidate.file),
+    }
 }
 
 impl fmt::Debug for Found {

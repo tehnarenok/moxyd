@@ -143,17 +143,17 @@ fn is_progressive(sof: u8) -> bool {
 }
 
 /// What the decoder does not tell.
-struct Layout {
+pub struct Layout {
     /// Everything before the compressed data.
     header_len: usize,
     /// More than one scan, so the decoder has to collect all coefficients.
-    buffered: bool,
+    pub buffered: bool,
     /// Samples per pixel: 1.5 for 4:2:0, 3 for 4:4:4.
     samples: f64,
 }
 
 impl Layout {
-    fn read(data: &[u8]) -> Result<Self> {
+    pub fn read(data: &[u8]) -> Result<Self> {
         let mut frame = None;
 
         for (marker, body, end) in Segments::new(data) {
@@ -198,7 +198,7 @@ impl Layout {
 
 /// Whether the end marker of the picture is there. An embedded thumbnail has
 /// its own, but inside a segment, which is skipped.
-fn is_complete(data: &[u8]) -> bool {
+pub fn is_complete(data: &[u8]) -> bool {
     Segments::new(data).any(|(marker, ..)| marker == EOI)
 }
 

@@ -5,16 +5,19 @@ mod files;
 mod images;
 mod input;
 mod once;
+mod tiff;
 
 use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
 
+use bytes::Bytes;
 use moxyd_auth::UploadPath;
 use moxyd_image::OutputFormat;
 use moxyd_storage::{BoxError, ObjectId, Part, TokenName};
 use moxyd_types::{metric, metrics::millis};
+use serde::{Serialize, Serializer};
 use tracing::{Span, debug, field::display, info};
 use uuid::Uuid;
 
@@ -71,6 +74,46 @@ pub struct UploadedVariant {
     pub name: String,
     /// In order of preference.
     pub formats: Vec<OutputFormat>,
+    /// `None` if it is one image.
+    pub tiles: Option<TilesInfo>,
+}
+
+/// What a viewer has to know about the tiles of an image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct TilesInfo {
+    /// Side of a tile.
+    pub size: u32,
+    /// The largest level.
+    pub max_zoom: u32,
+    /// Of the largest level.
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Without the name.
+impl Serialize for UploadedVariant {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Json {
+            formats: Vec<&'static str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            tiles: Option<TilesInfo>,
+        }
+
+        let json = Json {
+            formats: self.formats.iter().map(|format| format.name()).collect(),
+            tiles: self.tiles,
+        };
+        json.serialize(serializer)
+    }
+}
+
+impl UploadedVariant {
+    pub(crate) fn to_json(&self) -> Bytes {
+        serde_json::to_vec(self)
+            .expect("only strings and numbers")
+            .into()
+    }
 }
 
 impl Inner {

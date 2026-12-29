@@ -7,9 +7,12 @@ mod gif;
 mod heic;
 mod jpeg;
 mod png;
+mod tiff;
 mod webp;
 
+use bytes::Bytes;
 use serde::Deserialize;
+use tracing::warn;
 
 use crate::{
     error::{Error, Result},
@@ -25,6 +28,7 @@ pub enum SourceFormat {
     Gif,
     Webp,
     Heic,
+    Tiff,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize)]
@@ -36,7 +40,14 @@ pub enum OutputFormat {
 }
 
 impl SourceFormat {
-    pub const ALL: [Self; 5] = [Self::Jpeg, Self::Png, Self::Gif, Self::Webp, Self::Heic];
+    pub const ALL: [Self; 6] = [
+        Self::Jpeg,
+        Self::Png,
+        Self::Gif,
+        Self::Webp,
+        Self::Heic,
+        Self::Tiff,
+    ];
 
     /// In the config.
     pub fn name(self) -> &'static str {
@@ -46,6 +57,7 @@ impl SourceFormat {
             Self::Gif => "gif",
             Self::Webp => "webp",
             Self::Heic => "heic",
+            Self::Tiff => "tiff",
         }
     }
 }
@@ -127,6 +139,19 @@ pub struct Decoded {
     pub profile: Option<Vec<u8>>,
 }
 
+/// Real profiles have up to a few megabytes. The size comes from the file, and the
+/// memory for a copy of it is not limited by the size of the picture.
+const MAX_PROFILE: usize = 16 << 20;
+
+/// Without its profile, the image counts as sRGB, as with a damaged one.
+fn is_usable_profile(size: usize) -> bool {
+    let is_usable = size <= MAX_PROFILE;
+    if !is_usable {
+        warn!(size, "ignoring a color profile: too large");
+    }
+    is_usable
+}
+
 /// How a codec can share the work on one image between threads. The result is
 /// always the same.
 #[derive(Clone, Copy, Debug)]
@@ -172,7 +197,14 @@ pub trait Encoder: Sync {
     fn encode(&self, image: &Image, quality: Option<u8>, threads: usize) -> Result<Vec<u8>>;
 }
 
-const DECODERS: [&dyn Decoder; 5] = [&jpeg::Jpeg, &png::Png, &gif::Gif, &webp::Webp, &heic::Heic];
+const DECODERS: [&dyn Decoder; 6] = [
+    &jpeg::Jpeg,
+    &png::Png,
+    &gif::Gif,
+    &webp::Webp,
+    &heic::Heic,
+    &tiff::Tiff,
+];
 const ENCODERS: [&dyn Encoder; 3] = [&jpeg::Jpeg, &png::Png, &webp::Webp];
 
 pub fn decoder(head: &[u8]) -> Option<&'static dyn Decoder> {
@@ -201,19 +233,62 @@ pub fn probe(data: &[u8]) -> Result<ImageInfo> {
 pub fn inspect(data: &[u8]) -> Result<Inspected> {
     let decoder = decoder(data).ok_or(Error::UnsupportedFormat)?;
     let header = guard(|| decoder.header(data))?;
+    let info = describe(decoder.format(), &header)?;
+    Ok(Inspected { decoder, info })
+}
+
+/// After this many parts, a file is damaged on purpose.
+const MAX_PARTS: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Probe {
+    Done(ImageInfo),
+    /// Read 64 KiB from here, or up to the end of the file, and ask again with
+    /// this part too.
+    Missing(u64),
+}
+
+/// Like [`probe`], for a TIFF that is not in memory: its description can be
+/// anywhere. Other formats are `UnsupportedFormat`.
+///
+/// Never reads by itself. `size` is the one of the file, and `parts` are pieces of
+/// it and where they start.
+pub fn probe_parts(size: u64, parts: &[(u64, Bytes)]) -> Result<Probe> {
+    let parts: Vec<_> = parts.iter().map(|(at, part)| (*at, &part[..])).collect();
+    let Some((_, head)) = parts.iter().find(|(position, _)| *position == 0) else {
+        return Ok(Probe::Missing(0));
+    };
+    if detect(head) != Some(SourceFormat::Tiff) {
+        return Err(Error::UnsupportedFormat);
+    }
+
+    let file = tiff::Parts {
+        size,
+        parts: &parts,
+    };
+    match tiff::Layout::read(&file) {
+        Ok(layout) => describe(SourceFormat::Tiff, &layout.header()).map(Probe::Done),
+        Err(tiff::Stop::Failed(err)) => Err(err),
+        Err(tiff::Stop::Missing(_)) if parts.len() >= MAX_PARTS => {
+            Err(Error::invalid("the TIFF is spread over too many places"))
+        }
+        Err(tiff::Stop::Missing(position)) => Ok(Probe::Missing(position)),
+    }
+}
+
+fn describe(format: SourceFormat, header: &Header) -> Result<ImageInfo> {
     if header.shape.pixels() == 0 {
         return Err(Error::invalid("the image has no pixels"));
     }
 
     let shape = header.orientation.apply(header.shape);
-    let info = ImageInfo {
-        format: decoder.format(),
+    Ok(ImageInfo {
+        format,
         width: shape.width,
         height: shape.height,
         alpha: shape.alpha,
         decode_memory: header.decode_memory(),
-    };
-    Ok(Inspected { decoder, info })
+    })
 }
 
 /// `pixels` × `bytes`, for constants that are not whole numbers.
@@ -248,6 +323,12 @@ mod tests {
             (&heic(b"avif", b"mif1miaf"), None),
             (&heic(b"mif1", b"avifmiaf"), None),
             (&heic(b"isom", b"mp42"), None),
+            (b"II*\0\x08\0\0\0", Some(SourceFormat::Tiff)),
+            (b"MM\0*\0\0\0\x08", Some(SourceFormat::Tiff)),
+            (b"II+\0\x08\0\0\0", Some(SourceFormat::Tiff)),
+            (b"MM\0+\0\x08\0\0", Some(SourceFormat::Tiff)),
+            // A raw photo of a Canon camera.
+            (b"II*\0\x10\0\0\0CR\x02\0", None),
             (b"", None),
             (b"\xff", None),
             (b"<svg xmlns=", None),

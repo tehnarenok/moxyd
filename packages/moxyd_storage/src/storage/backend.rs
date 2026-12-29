@@ -137,23 +137,36 @@ impl Backend {
         self.operator.stat(path).await.map_err(Error::backend)
     }
 
-    /// Opens the whole file with one request, which also tells its size and
-    /// version. `None` if the caller has to `stat` first: always on the filesystem,
-    /// where that costs nothing, and on S3 if this request fails.
-    pub async fn open_whole(&self, path: &str) -> Result<Option<(Metadata, StoredBytes)>> {
+    /// Opens the first `len` bytes or the whole file with one request, which also
+    /// tells its size and version. A shorter file is not an error. `None` if the
+    /// caller has to `stat` first: always on the filesystem, where that costs
+    /// nothing, and on S3 if this request fails.
+    pub async fn open_start(
+        &self,
+        path: &str,
+        len: Option<u64>,
+    ) -> Result<Option<(Metadata, StoredBytes)>> {
         let Some(once) = &self.once else {
             return Ok(None);
         };
         let open = async {
-            let mut stream = once.reader(path).await?.into_stream(..).await?;
+            let reader = once.reader(path).await?;
+            let mut stream = match len {
+                Some(len) => reader.into_stream(..len).await?,
+                None => reader.into_stream(..).await?,
+            };
             let meta = stream.metadata().await?;
-            Ok((meta, stream))
+            Ok::<_, opendal::Error>((meta, stream))
         };
         let err = match timeout(S3_ANSWER_TIMEOUT, open).await {
             Ok(Ok((meta, stream))) => {
-                let bytes = self.unbroken(path, meta.clone(), stored_bytes(stream));
+                let size = meta.content_length();
+                let end = len.map_or(size, |len| len.min(size));
+                let bytes = self.unbroken(path, meta.clone(), end, stored_bytes(stream));
                 return Ok(Some((meta, bytes)));
             }
+            // S3 has no start of an empty file.
+            Ok(Err(err)) if err.kind() == ErrorKind::RangeNotSatisfied => return Ok(None),
             Ok(Err(err)) => Error::backend(err),
             Err(err) => Error::Backend(err.into()),
         };
@@ -164,13 +177,17 @@ impl Backend {
         Ok(None)
     }
 
-    /// If the connection breaks, reads the rest with another request, but only of
-    /// the same version.
-    fn unbroken(&self, path: &str, meta: Metadata, bytes: StoredBytes) -> StoredBytes {
+    /// The first `end` bytes. If the connection breaks, reads the rest with another
+    /// request, but only of the same version.
+    fn unbroken(&self, path: &str, meta: Metadata, end: u64, bytes: StoredBytes) -> StoredBytes {
         // Taken when it is used, because `open` repeats its requests itself.
         let rest = Some((self.clone(), path.to_owned(), meta));
         let read = move |(mut bytes, done, mut rest): (StoredBytes, u64, Option<_>)| async move {
             loop {
+                // For OpenDAL it is an error if a file ends before the range does.
+                if done == end {
+                    return Ok(None);
+                }
                 let err = match bytes.try_next().await {
                     Ok(Some(part)) => {
                         let done = done + part.len() as u64;
@@ -185,11 +202,15 @@ impl Backend {
                     return Err(err);
                 };
                 backend.retries.report(READ, 1, Duration::ZERO, &err);
-                let range = done..meta.content_length();
-                bytes = backend.open(&path, &meta, range).await?;
+                bytes = backend.open(&path, &meta, done..end).await?;
             }
         };
         stream::try_unfold((bytes, 0, rest), read).boxed()
+    }
+
+    /// Whether `open` never returns bytes of another version.
+    pub fn pins(&self, meta: &Metadata) -> bool {
+        self.operator.info().capability().read_with_if_match && meta.etag().is_some()
     }
 
     /// Opens stored bytes, pinned to the version in `meta` where possible.
@@ -204,7 +225,7 @@ impl Backend {
         }
 
         let mut reader = self.operator.reader_with(path);
-        if self.operator.info().capability().read_with_if_match
+        if self.pins(meta)
             && let Some(etag) = meta.etag()
         {
             reader = reader.if_match(etag);

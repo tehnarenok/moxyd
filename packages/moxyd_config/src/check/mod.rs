@@ -174,12 +174,12 @@ fn tenant(
 }
 
 fn images(images: &raw::Images, path: &str, problems: &mut Problems) {
-    if images.max_size == Some(0) {
-        problems.add(join(path, "max_size"), ZERO);
-    }
-    if images.max_pixels == Some(0) {
-        problems.add(join(path, "max_pixels"), ZERO);
-    }
+    limit(images.max_size.as_ref(), &join(path, "max_size"), problems);
+    limit(
+        images.max_pixels.as_ref(),
+        &join(path, "max_pixels"),
+        problems,
+    );
     if let Err(err) = images.quality.validate() {
         problems.add(join(path, "quality"), err.to_string());
     }
@@ -193,17 +193,27 @@ fn images(images: &raw::Images, path: &str, problems: &mut Problems) {
     }
 }
 
+fn limit(limit: Option<&raw::Limit>, path: &str, problems: &mut Problems) {
+    match limit {
+        Some(raw::Limit::All(0)) => problems.add(path, ZERO),
+        Some(raw::Limit::Formats(limits)) => {
+            for (source, limit) in limits {
+                if *limit == 0 {
+                    problems.add(join(path, source.name()), ZERO);
+                }
+            }
+        }
+        Some(raw::Limit::All(_)) | None => {}
+    }
+}
+
 fn variant(name: &str, variant: &raw::Variant, path: &str, problems: &mut Problems) {
     if !is_name(name) {
         problems.add(path, INVALID_NAME);
     }
 
     for (source, formats) in &variant.formats {
-        let source = match source {
-            raw::Source::Format(source) => source.name().to_owned(),
-            raw::Source::Others => "*".into(),
-        };
-        let path = join(path, &join("formats", &source));
+        let path = join(path, &join("formats", source.name()));
         if formats.is_empty() {
             problems.add(path, "must have at least one format");
         } else if has_repeated(formats) {

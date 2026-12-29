@@ -5,7 +5,7 @@ mod images;
 
 use std::{collections::HashMap, time::Duration};
 
-pub use images::{Images, Mode, Variant};
+pub use images::{Images, Mode, SourceLimit, TILES_INFO, Variant};
 use moxyd_auth::Issuer;
 use moxyd_image::Limits;
 use moxyd_storage::StorageConfig;

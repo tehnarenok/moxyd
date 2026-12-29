@@ -85,6 +85,13 @@ impl Image {
         self.data.capacity() as u64
     }
 
+    /// Keeps only the first bytes, as a smaller image in the same memory.
+    pub fn crop_memory(&mut self, shape: Shape) {
+        debug_assert!(shape.alpha == self.shape.alpha && shape.bytes() <= self.shape.bytes());
+        self.data.truncate(shape.bytes() as usize);
+        self.shape = shape;
+    }
+
     /// Turns RGBA without a transparent pixel into RGB, in the same memory.
     pub fn drop_unused_alpha(&mut self) {
         let pixels = self.data.as_chunks::<4>().0;

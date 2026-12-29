@@ -36,6 +36,7 @@ fn output(format: OutputFormat, width: Option<u32>) -> Output {
         },
         format,
         quality: None,
+        tiles: None,
     }
 }
 
@@ -130,8 +131,8 @@ impl Budget for Needed {
         self.0 = needed;
     }
 
-    fn attach(&mut self, bytes: Vec<u8>, _rest: u64) -> Result<Bytes> {
-        Ok(bytes.into())
+    fn attach(&mut self, pieces: Vec<Vec<u8>>, _rest: u64) -> Result<Vec<Bytes>> {
+        Ok(pieces.into_iter().map(Bytes::from).collect())
     }
 }
 
@@ -580,11 +581,15 @@ async fn a_result_above_the_estimate_takes_free_memory_or_fails() {
     };
 
     let mut permits = admit(4 << 20).await.unwrap();
-    let large = permits.attach(vec![0; 10 << 20], 3 << 20).unwrap();
+    let large = permits
+        .attach(vec![vec![0; 6 << 20], vec![0; 4 << 20]], 3 << 20)
+        .unwrap();
     // Exactly the result and the rest, nothing twice.
     assert_eq!(free(&processor).1, total - (13 << 10));
 
-    let err = permits.attach(vec![0; 60 << 20], 3 << 20).unwrap_err();
+    let err = permits
+        .attach(vec![vec![0; 60 << 20]], 3 << 20)
+        .unwrap_err();
     assert!(matches!(err, Error::Busy));
     assert_eq!(free(&processor).1, total - (13 << 10));
 

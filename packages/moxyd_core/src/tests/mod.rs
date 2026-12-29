@@ -6,6 +6,8 @@ mod log;
 mod once;
 mod original;
 mod read;
+mod tiff;
+mod tiles;
 mod upload;
 
 use std::{
@@ -95,6 +97,7 @@ fn variant(mode: Mode, width: u32, png: &[OutputFormat], others: &[OutputFormat]
         },
         format,
         quality: None,
+        tiles: None,
     };
     Variant {
         mode,
@@ -171,8 +174,8 @@ fn config(dir: &TempDir) -> CoreConfig {
                     unknown: Unknown::Allow,
                 }),
                 images: Some(Images {
-                    max_size: MAX_IMAGE,
-                    max_pixels: 1_000_000,
+                    max_size: MAX_IMAGE.into(),
+                    max_pixels: 1_000_000.into(),
                     variants: HashMap::from([
                         (
                             "lazy".into(),
@@ -349,16 +352,17 @@ impl Env {
     }
 }
 
-/// The folder with this name.
+/// The folder or the file with this name.
 fn walk_to(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
     let mut dirs = vec![dir.to_owned()];
     while let Some(dir) = dirs.pop() {
         if dir.file_name().unwrap() == name {
             return dir;
         }
-        let entries = std::fs::read_dir(&dir).unwrap();
-        let entries = entries.map(|entry| entry.unwrap().path());
-        dirs.extend(entries.filter(|path| path.is_dir()));
+        if dir.is_dir() {
+            let entries = std::fs::read_dir(&dir).unwrap();
+            dirs.extend(entries.map(|entry| entry.unwrap().path()));
+        }
     }
     panic!("no {name}");
 }
@@ -439,10 +443,15 @@ async fn body(read: Read) -> Vec<u8> {
 /// A gray gradient. Written by hand, because the size can be anything, and
 /// without compression.
 fn png(width: u32, height: u32) -> Vec<u8> {
+    let pixels = (0..height).flat_map(|y| (0..width).map(move |x| (x + y) as u8));
+    png_of(width, height, &pixels.collect::<Vec<_>>())
+}
+
+fn png_of(width: u32, height: u32, pixels: &[u8]) -> Vec<u8> {
     let mut rows = Vec::new();
-    for y in 0..height {
+    for row in pixels.chunks(width as usize) {
         rows.push(0);
-        rows.extend((0..width).map(|x| (x + y) as u8));
+        rows.extend(row);
     }
 
     let (mut a, mut b) = (1_u32, 0_u32);

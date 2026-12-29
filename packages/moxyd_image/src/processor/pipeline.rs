@@ -8,6 +8,7 @@ use crate::{
     error::{Error, Result},
     formats::{Encoder, ImageInfo, OutputFormat, Parallel, encoder},
     image::{Image, Shape},
+    tiles::{self, Encoding, Tiles},
     transform::{Fingerprint, Flatten, Pad, Resize, Transform},
 };
 
@@ -28,11 +29,15 @@ pub struct Pipeline {
     flatten: Option<Flatten>,
     encoder: &'static dyn Encoder,
     quality: Option<u8>,
+    tiles: Option<u32>,
 }
 
 impl Pipeline {
     pub fn new(output: &Output) -> Result<Self> {
         output.transform.validate()?;
+        if let Some(size) = output.tiles {
+            output.transform.validate_tiles(size)?;
+        }
         match (output.format, output.quality) {
             (OutputFormat::Png, Some(_)) => {
                 return Err(Error::config("PNG is lossless and has no quality"));
@@ -45,7 +50,11 @@ impl Pipeline {
 
     fn unchecked(output: &Output) -> Self {
         let config = &output.transform;
-        let fit = config.fit.unwrap_or_default();
+        // A viewer shows the whole image.
+        let fit = match output.tiles {
+            Some(_) => Fit::Inside,
+            None => config.fit.unwrap_or_default(),
+        };
         let position = config.position.unwrap_or_default();
         let target = config.target();
         let encoder = encoder(output.format);
@@ -73,6 +82,20 @@ impl Pipeline {
             flatten: (!encoder.supports_alpha()).then(|| Flatten(config.background.opaque())),
             encoder,
             quality: output.quality.or(output.format.default_quality()),
+            tiles: output.tiles,
+        }
+    }
+
+    /// How a picture is cut.
+    pub fn tiles(&self, shape: Shape) -> Option<Tiles> {
+        self.tiles.map(|size| Tiles::new(size, shape.size()))
+    }
+
+    fn encoding(&self) -> Encoding<'_> {
+        Encoding {
+            flatten: self.flatten.as_ref(),
+            encoder: self.encoder,
+            quality: self.quality,
         }
     }
 
@@ -102,6 +125,10 @@ impl Pipeline {
         }
         out.tag(self.encoder.format().name());
         out.bytes(&[self.quality.unwrap_or(0)]);
+        if let Some(size) = self.tiles {
+            out.tag("tiles");
+            out.number(size);
+        }
         out.finish()
     }
 
@@ -118,6 +145,10 @@ impl Pipeline {
     /// Size of the result.
     pub fn plan(&self, source: Shape) -> Result<(u32, u32)> {
         let shape = self.output(source);
+        if self.tiles.is_some() {
+            // Every tile has a side that all formats can hold.
+            return Ok(shape.size());
+        }
 
         let limit = self.encoder.max_side();
         if shape.width.max(shape.height) > limit {
@@ -133,7 +164,11 @@ impl Pipeline {
 
     /// Estimated size of the encoded result.
     pub fn result(&self, source: Shape) -> u64 {
-        self.encoder.result(self.output(source), self.quality) + RESULT_OVERHEAD
+        let shape = self.output(source);
+        match self.tiles {
+            Some(_) => self.encoding().result(shape),
+            None => self.encoder.result(shape, self.quality) + RESULT_OVERHEAD,
+        }
     }
 
     /// Peak memory without the source itself.
@@ -150,6 +185,9 @@ impl Pipeline {
                 held = output.bytes();
                 shape = output;
             }
+        }
+        if let Some(size) = self.tiles {
+            return peak.max(held + self.encoding().memory(size, shape));
         }
         if let Some(flatten) = &self.flatten {
             let output = flatten.output(shape);
@@ -182,6 +220,9 @@ impl Pipeline {
     /// How `encode` can share the work on the result of `transform`.
     pub fn parallel(&self, image: &Image) -> Parallel {
         let shape = image.shape();
+        if let Some(size) = self.tiles {
+            return self.encoding().parallel(size, shape);
+        }
         let shape = match &self.flatten {
             Some(flatten) => flatten.output(shape),
             None => shape,
@@ -189,13 +230,17 @@ impl Pipeline {
         self.encoder.parallel(shape)
     }
 
-    /// Encodes the result of `transform`.
-    pub fn encode(&self, image: &Image, threads: usize) -> Result<Vec<u8>> {
+    /// Encodes the result of `transform`. All pieces together are the file.
+    pub fn encode(&self, image: &Image, threads: usize) -> Result<Vec<Vec<u8>>> {
+        if let Some(size) = self.tiles {
+            return tiles::encode(size, image, self.encoding(), threads);
+        }
         let mut image = Cow::Borrowed(image);
         if let Some(flatten) = &self.flatten {
             image = flatten.apply(image)?;
         }
-        self.encoder.encode(&image, self.quality, threads)
+        let file = self.encoder.encode(&image, self.quality, threads)?;
+        Ok(vec![file])
     }
 }
 

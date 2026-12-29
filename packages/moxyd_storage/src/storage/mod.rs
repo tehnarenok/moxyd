@@ -23,7 +23,7 @@ use tokio::time::timeout;
 use tracing::Instrument;
 use uuid::Uuid;
 
-pub use self::read::ReadObject;
+pub use self::read::{FileVersion, ReadObject};
 use self::{backend::Backend, operation::Operation};
 use crate::{
     config::StorageConfig,
@@ -270,6 +270,25 @@ impl Storage {
         let operation =
             Operation::start("read", &bucket.storage, Some(&key.object), Some(&key.part));
         let result = read::read(bucket, &self.inner.keys, key, read::Requested::new(range))
+            .instrument(operation.span())
+            .await;
+        operation.finish(&result);
+        result
+    }
+
+    /// Reads more of a file that [`read`](Self::read) has opened, with one
+    /// request, and never of another version: that is [`Error::Replaced`].
+    pub async fn read_part(
+        &self,
+        file: &FileVersion,
+        range: impl RangeBounds<u64>,
+    ) -> Result<ReadObject> {
+        let ObjectKey { object, part } = file.key();
+        let bucket = self.bucket(&object.bucket)?;
+
+        let operation = Operation::start("read", &bucket.storage, Some(object), Some(part));
+        let requested = read::Requested::new(range);
+        let result = read::read_part(bucket, &self.inner.keys, file, requested)
             .instrument(operation.span())
             .await;
         operation.finish(&result);

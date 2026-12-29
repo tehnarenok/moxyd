@@ -13,33 +13,20 @@ use futures::{StreamExt, stream};
 use moxyd_image::{
     BoxError, Error, Fit, ImageProcessor, Job, Limits, Output, OutputFormat, TransformConfig,
     internals::{
-        Decoder, FIXED_MEMORY, Image, Parallel, Pipeline, Shape, decoder, encoder, estimate,
-        estimate_decoded,
+        Decoder, FIXED_MEMORY, Image, Pipeline, Shape, decoder, encoder, estimate, estimate_decoded,
     },
     probe,
 };
-use support::{Counting, file, measure, noise, picture, scaled, transparent, width};
+use support::{
+    Counting, ENCODINGS, check, file, measure, noise, on_threads, picture, scaled, transparent,
+    width,
+};
 
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
-/// The estimate may be this much higher than the peak.
-const MAX_WASTE: f64 = 1.5;
-/// Below this, waste does not matter, and growing buffers make the peak jump.
-const SMALL: u64 = 16 << 20;
 /// How much worse than a photo noise may be.
 const NOISE: u64 = 4;
-
-const ENCODINGS: [(OutputFormat, Option<u8>); 8] = [
-    (OutputFormat::Jpeg, Some(80)),
-    (OutputFormat::Jpeg, Some(90)),
-    (OutputFormat::Jpeg, Some(100)),
-    (OutputFormat::Png, None),
-    (OutputFormat::Webp, Some(75)),
-    (OutputFormat::Webp, Some(85)),
-    (OutputFormat::Webp, Some(90)),
-    (OutputFormat::Webp, Some(100)),
-];
 
 #[test]
 fn estimates_match_the_real_peak() {
@@ -49,31 +36,6 @@ fn estimates_match_the_real_peak() {
     jobs(&mut failures);
     unused_alpha(&mut failures);
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
-}
-
-/// `tight` also checks that the estimate does not waste memory.
-fn check(failures: &mut Vec<String>, name: &str, estimate: u64, peak: u64, tight: bool) {
-    let ratio = estimate as f64 / peak as f64;
-    println!("{name}: estimate {estimate}, peak {peak}, ratio {ratio:.2}");
-    if ratio < 1.0 {
-        failures.push(format!(
-            "{name}: peak {peak} exceeds the estimate {estimate}"
-        ));
-    } else if tight && ratio > MAX_WASTE && estimate > SMALL {
-        failures.push(format!(
-            "{name}: {estimate} is {ratio:.2} times the peak {peak}"
-        ));
-    }
-}
-
-/// Runs `test` on one thread, and on two if the codec can: the second one adds
-/// the most. It also gets the memory for that.
-fn on_threads(parallel: Parallel, mut test: impl FnMut(usize, u64)) {
-    for threads in [1, 2] {
-        if threads <= parallel.threads {
-            test(threads, parallel.memory * (threads as u64 - 1));
-        }
-    }
 }
 
 fn decoders(failures: &mut Vec<String>) {
@@ -171,6 +133,7 @@ fn jobs(failures: &mut Vec<String>) {
         transform,
         format,
         quality: None,
+        tiles: None,
     };
     let preview = || vec![output(width(512), OutputFormat::Webp)];
     let pad = TransformConfig {
@@ -229,6 +192,7 @@ fn jobs(failures: &mut Vec<String>) {
                     transform: width(3000),
                     format: OutputFormat::Jpeg,
                     quality: Some(quality),
+                    tiles: None,
                 })
                 .collect(),
             // The constant for results covers the most detailed photo.
@@ -289,6 +253,7 @@ fn unused_alpha(failures: &mut Vec<String>) {
             transform: TransformConfig::default(),
             format,
             quality: None,
+            tiles: None,
         })
         .unwrap();
         let (_, peak) = measure(|| {

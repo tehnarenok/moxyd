@@ -36,8 +36,33 @@ pub struct Uploaded {
 pub struct UploadedImage {
     pub width: u32,
     pub height: u32,
-    /// The formats of every variant of this image.
-    pub variants: BTreeMap<String, Vec<String>>,
+    /// Every variant of this image, by name.
+    pub variants: BTreeMap<String, UploadedVariant>,
+}
+
+/// A variant that can be requested. It does not have to exist yet.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct UploadedVariant {
+    /// In order of preference.
+    pub formats: Vec<String>,
+    /// `None` if it is one image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tiles: Option<Tiles>,
+}
+
+/// What a viewer has to know about an image that is cut into tiles. The name of
+/// one is `<variant>@<z>_<x>_<y>`, with `z` from 0 to `max_zoom`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct Tiles {
+    /// Side of a tile.
+    pub size: u32,
+    /// The largest level.
+    pub max_zoom: u32,
+    /// Of the largest level.
+    pub width: u32,
+    pub height: u32,
 }
 
 /// URLs are not read, they are built from the id.
@@ -49,12 +74,7 @@ struct Received {
     width: Option<u32>,
     height: Option<u32>,
     #[serde(default)]
-    variants: BTreeMap<String, Variant>,
-}
-
-#[derive(Deserialize)]
-struct Variant {
-    formats: Vec<String>,
+    variants: BTreeMap<String, UploadedVariant>,
 }
 
 #[derive(Deserialize)]
@@ -93,11 +113,7 @@ fn uploaded(area: &Area, media: MediaType, body: &[u8]) -> Result<Uploaded, Erro
         (MediaType::Images, Some(width), Some(height)) => Some(UploadedImage {
             width,
             height,
-            variants: received
-                .variants
-                .into_iter()
-                .map(|(name, variant)| (name, variant.formats))
-                .collect(),
+            variants: received.variants,
         }),
         (MediaType::Images, ..) => return Err(not_moxyd()),
     };
@@ -145,12 +161,7 @@ struct ImageJson<'a> {
     width: u32,
     height: u32,
     url_template: String,
-    variants: BTreeMap<&'a str, FormatsJson<'a>>,
-}
-
-#[derive(Serialize)]
-struct FormatsJson<'a> {
-    formats: &'a [String],
+    variants: &'a BTreeMap<String, UploadedVariant>,
 }
 
 impl Serialize for Uploaded {
@@ -161,11 +172,7 @@ impl Serialize for Uploaded {
                 width: image.width,
                 height: image.height,
                 url_template: object.template().map_err(S::Error::custom)?.to_string(),
-                variants: image
-                    .variants
-                    .iter()
-                    .map(|(name, formats)| (name.as_str(), FormatsJson { formats }))
-                    .collect(),
+                variants: &image.variants,
             }),
             None => None,
         };

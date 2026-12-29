@@ -193,7 +193,7 @@ async fn a_lower_limit_of_pixels_does_not_read_the_original() {
     let object = uploaded(&env, png(50, 50)).await;
     let core = env.restart(|config| {
         let images = config.buckets.get_mut(BUCKET).unwrap().images.as_mut();
-        images.unwrap().max_pixels = 2000;
+        images.unwrap().max_pixels = 2000.into();
     });
     let cookie = env.cookie(USER);
     let credentials = Credentials {
@@ -366,6 +366,17 @@ async fn nobody_waits_for_the_write() {
     let calls = env.take_calls();
     let origs = calls.iter().filter(|call| **call == (READ, "_orig"));
     assert_eq!(origs.count(), 1);
+}
+
+/// Encrypting a large file takes long and does not pause.
+#[tokio::test]
+async fn the_answer_comes_before_the_write_begins() {
+    let env = Env::new();
+    let object = uploaded(&env, png(50, 50)).await;
+    env.read(&object, "lazy.webp", &[]).await.unwrap();
+    assert!(!env.take_calls().contains(&(Op::Write, "variant")));
+    env.wait_until_idle().await;
+    assert_eq!(env.take_calls(), [(Op::Write, "variant")]);
 }
 
 #[tokio::test]

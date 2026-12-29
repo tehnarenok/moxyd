@@ -2,7 +2,7 @@
 
 use image::{ColorType, ImageDecoder, ImageError, Limits, metadata::Orientation as Exif};
 
-use super::Decoded;
+use super::{Decoded, is_usable_profile};
 use crate::{
     error::{Error, Result},
     image::{Image, Orientation, Shape},
@@ -43,6 +43,7 @@ pub fn decode(mut decoder: impl ImageDecoder, max_memory: u64) -> Result<Decoded
     let shape = shape(&decoder);
     let orientation = orientation(&mut decoder);
     let profile = decoder.icc_profile().ok().flatten();
+    let profile = profile.filter(|profile| is_usable_profile(profile.len()));
     let color = decoder.color_type();
     let size = usize::try_from(decoder.total_bytes())
         .map_err(|_| Error::TooLarge("the pixels do not fit into memory".into()))?;
@@ -97,6 +98,22 @@ pub fn spread_gray(data: &mut [u8], shape: Shape) {
     }
 }
 
+pub fn divide_by_alpha(rgba: &mut [u8]) {
+    for pixel in rgba.as_chunks_mut::<4>().0 {
+        let alpha = u32::from(pixel[3]);
+        if (1..MAX_8).contains(&alpha) {
+            for sample in &mut pixel[..3] {
+                *sample = div_round(u32::from(*sample) * MAX_8, alpha).min(MAX_8) as u8;
+            }
+        }
+    }
+}
+
+/// One sample with 16 bits to 8 bits.
+pub fn narrow_sample(sample: u16) -> u8 {
+    div_round(u32::from(sample) * MAX_8, MAX_16) as u8
+}
+
 /// 16-bit samples in native byte order to 8-bit RGB(A).
 fn narrow(wide: &[u8], samples: usize, shape: Shape) -> Vec<u8> {
     let mut data = Vec::with_capacity(shape.bytes() as usize);
@@ -104,8 +121,7 @@ fn narrow(wide: &[u8], samples: usize, shape: Shape) -> Vec<u8> {
 
     for pixel in wide.chunks_exact(samples * 2) {
         let sample = |index: usize| {
-            let value = u16::from_ne_bytes([pixel[index * 2], pixel[index * 2 + 1]]);
-            div_round(u32::from(value) * MAX_8, MAX_16) as u8
+            narrow_sample(u16::from_ne_bytes([pixel[index * 2], pixel[index * 2 + 1]]))
         };
         match gray {
             true => data.extend([sample(0); 3]),

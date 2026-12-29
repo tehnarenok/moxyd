@@ -2,7 +2,8 @@
 
 Turns one image into one or more others: resized, cropped, in another format, without metadata such as the place where a photo was taken.
 
-- **In:** JPEG, PNG, GIF, WebP, HEIC. **Out:** JPEG, PNG, WebP.
+- **In:** JPEG, PNG, GIF, WebP, HEIC, TIFF. **Out:** JPEG, PNG, WebP.
+- **Tiles:** a large image in several sizes, cut into squares, in one file.
 - Pure Rust, no C libraries.
 - **Limits for memory and CPU.** Images wait for their turn on threads of their own, so the server stays fast.
 
@@ -21,6 +22,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         transform: TransformConfig { width: Some(320), ..Default::default() },
         format: OutputFormat::Webp,
         quality: None,
+        tiles: None,
     };
     let job = Job { outputs: vec![small], max_pixels: 50_000_000 };
     let input = stream::iter([Ok(photo.into())]);

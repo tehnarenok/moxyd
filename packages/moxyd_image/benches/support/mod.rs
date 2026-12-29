@@ -11,8 +11,8 @@ use std::{
 };
 
 use moxyd_image::{
-    Fit, Position, TransformConfig,
-    internals::{Image, Orient, Resize, Shape, Target, ToSrgb, Transform, decoder},
+    Fit, OutputFormat, Position, TransformConfig,
+    internals::{Image, Orient, Parallel, Resize, Shape, Target, ToSrgb, Transform, decoder},
 };
 
 /// Counts the memory of the whole process. Sees only Rust allocations.
@@ -139,5 +139,47 @@ pub fn width(width: u32) -> TransformConfig {
     TransformConfig {
         width: Some(width),
         ..Default::default()
+    }
+}
+
+// ------------------------------------------------------- estimates of memory
+
+/// The estimate may be this much higher than the peak.
+pub const MAX_WASTE: f64 = 1.5;
+/// Below this, waste does not matter, and growing buffers make the peak jump.
+pub const SMALL: u64 = 16 << 20;
+pub const ENCODINGS: [(OutputFormat, Option<u8>); 8] = [
+    (OutputFormat::Jpeg, Some(80)),
+    (OutputFormat::Jpeg, Some(90)),
+    (OutputFormat::Jpeg, Some(100)),
+    (OutputFormat::Png, None),
+    (OutputFormat::Webp, Some(75)),
+    (OutputFormat::Webp, Some(85)),
+    (OutputFormat::Webp, Some(90)),
+    (OutputFormat::Webp, Some(100)),
+];
+
+/// `tight` also checks that the estimate does not waste memory.
+pub fn check(failures: &mut Vec<String>, name: &str, estimate: u64, peak: u64, tight: bool) {
+    let ratio = estimate as f64 / peak as f64;
+    println!("{name}: estimate {estimate}, peak {peak}, ratio {ratio:.2}");
+    if ratio < 1.0 {
+        failures.push(format!(
+            "{name}: peak {peak} exceeds the estimate {estimate}"
+        ));
+    } else if tight && ratio > MAX_WASTE && estimate > SMALL {
+        failures.push(format!(
+            "{name}: {estimate} is {ratio:.2} times the peak {peak}"
+        ));
+    }
+}
+
+/// Runs `test` on one thread, and on two if the codec can: the second one adds
+/// the most. It also gets the memory for that.
+pub fn on_threads(parallel: Parallel, mut test: impl FnMut(usize, u64)) {
+    for threads in [1, 2] {
+        if threads <= parallel.threads {
+            test(threads, parallel.memory * (threads as u64 - 1));
+        }
     }
 }

@@ -15,13 +15,15 @@ use moxyd_types::{
     metrics::{Counted, millis},
 };
 use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore, watch},
+    sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit, watch},
+    task::yield_now,
     time::timeout,
 };
 use tracing::{Instrument, Span, debug, field::Empty, info_span};
 
 use crate::{
     Inner,
+    config::SourceLimit,
     error::{Error, Result},
     meta::Meta,
     read::{Candidate, Choices, key},
@@ -36,7 +38,7 @@ pub struct Generation {
     pub object: ObjectId,
     pub candidate: Arc<Candidate>,
     pub choices: Arc<Choices>,
-    pub max_pixels: u64,
+    pub max_pixels: SourceLimit,
     /// If it is already known.
     pub meta: Option<Arc<Meta>>,
 }
@@ -88,13 +90,20 @@ impl Running {
 /// Not without end: an unusual image could need more than there ever is.
 const ATTEMPTS: usize = 5;
 
-/// Where generations wait, first come, first served. Whoever waits here holds
-/// nothing that others need, so this cannot block forever.
+/// Where generations wait, first come, first served. Whoever waits for a turn
+/// holds no memory, and permits are always taken in the order `tiles`, `large`,
+/// `turns`, so this cannot block forever.
 pub struct Line {
     /// One permit per generation that has no turn yet.
     places: Arc<Semaphore>,
     /// One permit per generation that reads or processes an original.
     turns: Semaphore,
+    /// One permit: cutting tiles can take minutes, and a few of these would take
+    /// all turns and all memory from ordinary images.
+    tiles: Semaphore,
+    /// One permit for originals that need more than half of `source_memory`. A
+    /// second one would wait for the first, and all others behind it.
+    large: Semaphore,
 }
 
 impl Line {
@@ -102,13 +111,30 @@ impl Line {
         Self {
             places: Arc::new(Semaphore::new(places)),
             turns: Semaphore::new(turns.min(Semaphore::MAX_PERMITS)),
+            tiles: Semaphore::new(1),
+            large: Semaphore::new(1),
         }
     }
 
     /// Everyone who waits, now or later, gets `Busy`.
     pub fn close(&self) {
+        self.tiles.close();
+        self.large.close();
         self.turns.close();
     }
+}
+
+/// `None` if it is not needed. An error if the line was closed by `shutdown`.
+async fn permit(
+    semaphore: &Semaphore,
+    is_needed: bool,
+    span: impl FnOnce() -> Span,
+) -> Result<Option<SemaphorePermit<'_>>> {
+    if !is_needed {
+        return Ok(None);
+    }
+    let permit = semaphore.acquire().instrument(span()).await;
+    permit.map(Some).map_err(|_| Error::Busy)
 }
 
 /// Of a generation that has no turn yet.
@@ -133,7 +159,18 @@ impl Inner {
     /// Waits for the running task of this file, or starts one, but not longer
     /// than `variant_wait`. The task goes on if nobody waits any more.
     pub async fn generate(self: &Arc<Self>, generation: Generation) -> Result<Outcome> {
-        let Task { mut progress, span } = self.join_or_start(generation)?;
+        let task = self.join_or_start(generation)?;
+        self.wait_for(task).await
+    }
+
+    /// `None` if this file is not being made or stored right now.
+    pub async fn wait_if_running(&self, object: &ObjectId, file: &str) -> Option<Result<Outcome>> {
+        let key = (object.clone(), file.to_owned());
+        let task = self.running.lock().get(&key).cloned();
+        Some(self.wait_for(task?).await)
+    }
+
+    async fn wait_for(&self, Task { mut progress, span }: Task) -> Result<Outcome> {
         let wait = info_span!("wait for variant");
         // The task can belong to the trace of another request.
         wait.follows_from(&span);
@@ -211,6 +248,8 @@ impl Inner {
             }
         };
         sender.send_replace(Some(Ok(Outcome::Image(image.clone()))));
+        // Encrypting does not pause, and whoever was woken can be on this thread.
+        yield_now().await;
 
         // Nobody waits for the write, and its error is already logged. The entry
         // stays until it ends, otherwise a request in between would start again.
@@ -219,7 +258,8 @@ impl Inner {
             Part::Variant(generation.candidate.file.clone()),
         );
         let body = stream::iter(image.chunks.into_iter().map(Ok::<_, BoxError>));
-        let _ = self.store.in_time(&key, self.store.write(&key, body)).await;
+        let write = self.store.write(&key, body);
+        let _ = self.store.in_time(&key, image.size, write).await;
         drop(entry);
     }
 
@@ -236,7 +276,9 @@ impl Inner {
             Some(meta) => meta.clone(),
             None => {
                 let load = self.store.load_meta(object);
-                self.store.in_time(&key(object, Part::Meta), load).await?
+                self.store
+                    .in_time(&key(object, Part::Meta), 0, load)
+                    .await?
             }
         };
         let source = meta.image().ok_or_else(|| self.not_an_image(object))?;
@@ -247,14 +289,14 @@ impl Inner {
 
         // The limit can be lower than at the upload. Then the original would be read
         // at every request, only to be refused.
-        if source.pixels() > *max_pixels {
+        if source.pixels() > max_pixels.get(source.format) {
             return Err(Error::TooLarge);
         }
 
         // Once more: the answer that led here can be older than the end of another
         // generation. Then all of this work would be repeated.
         let key = key(object, Part::Variant(candidate.file.clone()));
-        let stored = self.store.in_time(&key, self.store.read(&key, ..)).await;
+        let stored = self.store.in_time(&key, 0, self.store.read(&key, ..)).await;
         match stored {
             Ok(_) => return Ok(Outcome::Stored),
             Err(Error::NotFound) => {}
@@ -264,7 +306,7 @@ impl Inner {
         let mut place = Some(place);
         let mut attempt = 1;
         loop {
-            match self.in_turn(generation, meta.size, &mut place).await {
+            match self.in_turn(generation, &meta, &mut place).await {
                 // Nothing is held any more, so it can wait once more.
                 Err(moxyd_image::Error::Busy) if attempt < ATTEMPTS => attempt += 1,
                 Err(moxyd_image::Error::Busy) => {
@@ -279,20 +321,35 @@ impl Inner {
         }
     }
 
-    /// Waits for a turn, then for a place in the image queue, and then for the
-    /// memory of the whole original, always in this order. The outer error is one
-    /// of `moxyd_image`.
+    /// Waits until no other tiles are cut and no other very large original is
+    /// read, if this is one. Then for a turn, for a place in the image queue, and
+    /// for the memory of the whole original, always in this order. The outer error
+    /// is one of `moxyd_image`.
     async fn in_turn(
         &self,
         generation: &Generation,
-        size: u64,
+        meta: &Meta,
         place: &mut Option<Place>,
     ) -> moxyd_image::Result<Result<Encoded>> {
         let begin = Instant::now();
-        let turn = self.line.turns.acquire();
-        let Ok(_turn) = turn.instrument(info_span!("wait for a turn")).await else {
-            // Closed by `shutdown`.
-            return Ok(Err(Error::Busy));
+        let has_tiles = generation.candidate.output.tiles.is_some();
+        let is_large = self.source_memory.is_large(meta.size);
+        let line = &self.line;
+        let permits = async {
+            let tiles = permit(&line.tiles, has_tiles, || {
+                info_span!("wait for other tiles")
+            });
+            let tiles = tiles.await?;
+            let large = permit(&line.large, is_large, || {
+                info_span!("wait for another large original")
+            });
+            let large = large.await?;
+            let turn = permit(&line.turns, true, || info_span!("wait for a turn"));
+            Ok((tiles, large, turn.await?))
+        };
+        let (_tiles, large, _turn) = match permits.await {
+            Ok(permits) => permits,
+            Err(err) => return Ok(Err(err)),
         };
         // Does not wait in the line any more.
         place.take();
@@ -300,16 +357,19 @@ impl Inner {
 
         let queue = self.processor.place();
         let queue = queue.instrument(info_span!("wait for a place")).await?;
-        let source = match self.load_source(&generation.object, size).await {
+        let source = match self.load_source(&generation.object, meta.size).await {
             Ok(source) => source,
             Err(err) => return Ok(Err(err)),
         };
         let job = Job {
             outputs: vec![generation.candidate.output.clone()],
-            max_pixels: generation.max_pixels,
+            // Already checked, with the limit of its format.
+            max_pixels: u64::MAX,
         };
         let input = stream::iter([Ok(source)]);
         let mut processed = self.processor.process_at(queue, input, job).await?;
+        // It is decoded, and its memory is free again.
+        drop(large);
         let Some(image) = processed.images.next().await else {
             // One output gives one result, unless its thread died.
             let reason: BoxError = "the image task gave no result".into();
@@ -334,7 +394,7 @@ impl Inner {
             }
             Ok(buffer.finish())
         };
-        self.store.in_time(&key, read).await
+        self.store.in_time(&key, size, read).await
     }
 }
 

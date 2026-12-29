@@ -18,6 +18,9 @@ pub enum Error {
     NotFound,
     #[error("range starts beyond the end of the file, size is {size}")]
     RangeNotSatisfiable { size: u64 },
+    /// Only returned by `Storage::read_part`.
+    #[error("the file was replaced since it was opened")]
+    Replaced,
     /// Only returned by `Storage::check` and `Storage::prepare`.
     #[error("storage {storage:?} is not available")]
     Unavailable {

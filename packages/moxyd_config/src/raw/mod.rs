@@ -1,6 +1,7 @@
 //! What the file looks like. An inherited field is an `Option`, which only
 //! `resolve` fills in. Unknown fields are an error at every level.
 
+mod limit;
 mod variant;
 
 use std::{
@@ -21,7 +22,10 @@ use serde::{
 use serde_path_to_error::Segment;
 use yaml_serde::Value;
 
-pub use self::variant::{Mode, Source, Variant};
+pub use self::{
+    limit::Limit,
+    variant::{Mode, Source, Variant},
+};
 use crate::{
     error::{Problem, join},
     text::Expanded,
@@ -189,9 +193,10 @@ pub struct Files {
 pub struct Images {
     /// Required, like in `Files`.
     pub enabled: bool,
-    #[serde(default, deserialize_with = "units::optional_size")]
-    pub max_size: Option<u64>,
-    pub max_pixels: Option<u64>,
+    #[serde(default, deserialize_with = "limit::size")]
+    pub max_size: Option<Limit>,
+    #[serde(default, deserialize_with = "limit::count")]
+    pub max_pixels: Option<Limit>,
     pub serve_orig: Option<bool>,
     #[serde(default)]
     pub quality: Quality,

@@ -42,6 +42,11 @@ impl Memory {
         bytes.div_ceil(UNIT) <= self.units.into()
     }
 
+    /// Whether two of this size do not fit at the same time.
+    pub fn is_large(&self, bytes: u64) -> bool {
+        bytes.div_ceil(UNIT) > u64::from(self.units / 2)
+    }
+
     /// `TooLarge` if there can never be enough.
     fn units(&self, bytes: u64) -> Result<u32> {
         if !self.can_hold(bytes) {

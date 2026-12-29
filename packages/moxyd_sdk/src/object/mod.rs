@@ -6,7 +6,7 @@ use std::{
 };
 
 use moxyd_auth::{ObjectUrl, Op, UrlName};
-use moxyd_types::{MediaType, ObjectId};
+use moxyd_types::{MediaType, ObjectId, UrlVariant};
 #[cfg(feature = "client")]
 use reqwest::Method;
 #[cfg(feature = "client")]
@@ -59,17 +59,29 @@ impl Object {
     }
 
     /// `small`, or `small.webp` for one format. Without it, moxyd chooses one that
-    /// the browser supports.
+    /// the browser supports. `zoom@2_1_0.webp` is one tile. A viewer needs all of
+    /// them, so give it a signed [`template`](Self::template).
     pub fn variant(&self, name: &str) -> Result<Url> {
-        let (variant, format) = match name.split_once('.') {
-            Some((variant, format)) => (variant, Some(format)),
-            None => (name, None),
-        };
-        let exists = self.variants()?.get(variant).is_some_and(|formats| {
-            format.is_none_or(|format| formats.iter().any(|known| known == format))
+        let variants = self.variants()?;
+        let exists = UrlVariant::parse(name).is_some_and(|wanted| {
+            let formats = variants.get(wanted.name);
+            formats.is_some_and(|formats| {
+                let is_known = |format| formats.iter().any(|known| known == format);
+                wanted.format.is_none_or(is_known)
+            })
         });
         match exists {
             true => self.url(UrlName::Variant(name.into())),
+            false => Err(self.unknown(&format!("there is no variant `{name}`"))),
+        }
+    }
+
+    /// `zoom.json`: what a viewer needs to know about the tiles of `zoom`. The
+    /// config of the SDK does not say which variants have tiles. For others, the
+    /// URL is 404.
+    pub fn tiles_info(&self, name: &str) -> Result<Url> {
+        match self.variants()?.contains_key(name) {
+            true => self.url(UrlName::Variant(format!("{name}.json"))),
             false => Err(self.unknown(&format!("there is no variant `{name}`"))),
         }
     }

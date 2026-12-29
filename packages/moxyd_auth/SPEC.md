@@ -201,7 +201,7 @@ pub struct ObjectId {
 
 pub enum UrlName {
     Template,                     // `{variant}`
-    Variant(String),              // `small` or `small.webp`
+    Variant(String),              // `small`, `small.webp` or `zoom@2_1_0.webp`. Signed as it is
     Orig,
 }
 
@@ -412,7 +412,7 @@ testdata/
 - **Operations:** each one alone does not allow what belongs to another.
 - **`once`:** two tokens of the same second differ; everything but 16 bytes in base64url is `Malformed`; the day is the one of expiry.
 - **`for=exists`:** allowed with each of the four operations; not valid for any URL of the content, and no signature of a URL is valid for it.
-- **Variants:** one signature works for every name and format, but not for `_orig`, another object or `files`; adding or removing `for` breaks any signature; a request for a variant literally named `*` is rejected.
+- **Variants:** one signature works for every name and format, but not for `_orig`, another object or `files`; adding or removing `for` breaks any signature; a request for a variant literally named `*` is rejected. The same for tiles: the signature of the template opens all of them, the one of a variant or a tile no other. `zoom@01_0_0` and `zoom@1_0` are not names.
 - **URLs:** `parse` and `build` are inverse. Rejected: another host, scheme or port, `media.example.com.evil.com`, `user@host`, a longer name (`/moxyd2/`, `/my-bucket2/`), the bucket with the `public_url` of another one, `..`, `//`, `%2e`, queries. All of it with and without `with_moxyd`. Buckets whose URLs overlap are refused by `Urls::new`. Every field of `Expected` alone and together.
 - **Signed objects:** for one signature, every changed part of the path is rejected: bucket, tenant, value, type, id and name. The same for a tenant or a value that is missing or added. The signed text is compared with one that is written out.
 - **Config:** repeated key ids and secrets, empty rules; errors never contain a secret, also not one in the field of the id.

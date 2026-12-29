@@ -361,6 +361,30 @@ fn every_change() {
             &[],
         ),
         (
+            "max_pixels: 1000",
+            "max_pixels: { png: 900, webp: 2000, '*': 1000 }",
+            &["warn links buckets.one.images.max_pixels.png"],
+            &["warn links buckets.one.images.max_pixels.webp"],
+        ),
+        (
+            "max_size: 5MiB",
+            "max_size: { png: 5MiB, '*': 5MiB }",
+            &[],
+            &[],
+        ),
+        (
+            "width: 100,",
+            "width: 100, tiles: 512,",
+            &[
+                "error links buckets.one.images.variants.large.tiles",
+                "warn cost buckets.one.images.variants.large",
+            ],
+            &[
+                "error links buckets.one.images.variants.large.tiles",
+                "warn cost buckets.one.images.variants.large",
+            ],
+        ),
+        (
             "[pdf, zip]",
             "[pdf]",
             &["warn links buckets.one.files.allow"],
@@ -683,4 +707,35 @@ fn placeholders() {
     let err = err.to_string();
     assert!(err.starts_with("buckets.one.ttl: "), "{err}");
     assert!(err.contains("`TTL`") && !err.contains("KEY"), "{err}");
+}
+
+/// The URLs of tiles stay the same when their grid changes.
+#[test]
+fn changes_of_tiles() {
+    const LARGE: &str = "buckets.one.images.variants.large";
+    let with = |settings: &str| replace("width: 100,", settings);
+    let old = with("width: 1000, tiles: 512,");
+    for (settings, expected) in [
+        ("width: 1000, tiles: 256,", &["error links .tiles"][..]),
+        ("width: 900, tiles: 256,", &["error links .tiles"]),
+        ("width: 900, tiles: 512,", &["warn links .width"]),
+        ("tiles: 512,", &["warn links .width"]),
+        (
+            "height: 900, tiles: 512,",
+            &["warn links .height", "warn links .width"],
+        ),
+        ("width: 1000, tiles: 512, background: '#000000',", &[]),
+        ("width: 1000, tiles: 512, quality: { jpeg: 50 },", &[]),
+    ] {
+        let mut expected: Vec<_> = expected
+            .iter()
+            .map(|change| change.replace(" .", &format!(" {LARGE}.")))
+            .collect();
+        expected.push(format!("warn cost {LARGE}"));
+        let new = with(settings);
+        assert_eq!(changes(&old, &new), expected, "{settings}");
+    }
+    // Without tiles, a name stays the whole picture.
+    let changes = changes(&with("width: 1000,"), &with("width: 900,"));
+    assert_eq!(changes, [format!("warn cost {LARGE}")]);
 }

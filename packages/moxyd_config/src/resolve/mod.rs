@@ -8,7 +8,7 @@ use std::{
 };
 
 use moxyd_auth::PublicUrl;
-use moxyd_core::{CoreConfig, CoreLimits, Parameter};
+use moxyd_core::{CoreConfig, CoreLimits, Parameter, SourceLimit};
 use moxyd_image::{Output, OutputFormat, Quality, SourceFormat};
 use moxyd_proxy::{BucketHttp, Caching, ProxyConfig};
 use moxyd_storage::{BucketConfig, StorageConfig};
@@ -220,14 +220,18 @@ fn images(images: raw::Images) -> moxyd_core::Images {
     let quality = images.quality;
 
     moxyd_core::Images {
-        max_size: images.max_size.unwrap_or(MAX_IMAGE_SIZE),
-        max_pixels: images.max_pixels.unwrap_or(MAX_PIXELS),
+        max_size: limit(images.max_size.as_ref(), MAX_IMAGE_SIZE),
+        max_pixels: limit(images.max_pixels.as_ref(), MAX_PIXELS),
         variants: images
             .variants
             .into_iter()
             .map(|(name, raw)| (name, variant(raw, &quality)))
             .collect(),
     }
+}
+
+fn limit(limit: Option<&raw::Limit>, default: u64) -> SourceLimit {
+    SourceLimit::new(|format| limit.and_then(|limit| limit.get(format)).unwrap_or(default))
 }
 
 fn variant(mut raw: raw::Variant, bucket: &Quality) -> moxyd_core::Variant {
@@ -240,6 +244,7 @@ fn variant(mut raw: raw::Variant, bucket: &Quality) -> moxyd_core::Variant {
             .get(format)
             .or(bucket.get(format))
             .or(format.default_quality()),
+        tiles: raw.tiles,
     };
 
     moxyd_core::Variant {

@@ -65,7 +65,7 @@ Besides the error, `Change` and `Placeholders`, this is the only public type of 
 `CoreConfig` is defined in the [spec of `moxyd_core`](../moxyd_core/SPEC.md), section 2, and `ProxyConfig` in the [spec of `moxyd_proxy`](../moxyd_proxy/SPEC.md), section 2. **No field in them means "inherited".**
 
 - One bucket of the file becomes three parts: for `moxyd_storage` (`storage`, `encryption`), for `moxyd_core` and for `moxyd_proxy`. All three always have the same buckets and tenants.
-- `outputs` is complete: `"*"` is replaced with the formats that are not listed, and `quality` is in every `Output`. Nobody else knows that `"*"` exists.
+- `outputs` is complete: `"*"` is replaced with the formats that are not listed, in `formats` and in the limits of images, and `quality` is in every `Output`. Nobody else knows that `"*"` exists.
 
 ## 3. Inheritance
 
@@ -142,7 +142,7 @@ What a constructor checks (`Storage::new`, `Verifier::new`, `ImageProcessor::new
 
 - There is at least one. `files` or `images` is enabled.
 - `storage` names a storage that exists. `Storage::new` checks this too, but its message quotes the name, which can be the variable of a secret.
-- `max_size`, `max_pixels`, `ttl`, `file_uploads`, `max_waiting_variants` and all timeouts are above 0. `max_age` may be 0.
+- `max_size` and `max_pixels`, for every format, `ttl`, `file_uploads`, `max_waiting_variants` and all timeouts are above 0. `max_age` may be 0.
 - Every bucket has a `public_url`, its own or the one of the server.
 - `Urls::new` of `moxyd_auth` accepts all `public_url`. This finds invalid ones and those that overlap.
 - `require_tenant` needs at least one tenant.
@@ -159,7 +159,8 @@ What a constructor checks (`Storage::new`, `Verifier::new`, `ImageProcessor::new
 
 **Variants**
 
-- Every source format has at least one output: through its own entry or `"*"`. Source formats are `jpeg`, `png`, `gif`, `webp`, `heic`; outputs are `jpeg`, `png`, `webp`.
+- `tiles` is between 128 and 1024, and is not used together with `aspect`, `fit`, `position` or `enlarge`. `moxyd_image` checks it, the path is added here.
+- Every source format has at least one output: through its own entry or `"*"`. Source formats are `jpeg`, `png`, `gif`, `webp`, `heic`, `tiff`; outputs are `jpeg`, `png`, `webp`.
 - No list is empty or names a format twice.
 
 **Issuers**
@@ -230,6 +231,8 @@ src/
 - **Secrets:** no value of a secret field in any error or in `Debug`, also with a wrong type or in the wrong setting, and if it looks like an error message.
 - **Messages:** the reason stays when the value is hidden, no names of Rust types, the place of a syntax error once.
 - **Formats:** `"*"` alone, together with others, missing.
+- **Limits of images:** one value, one per format, without `"*"`, 0, an unknown format.
+- **Tiles:** too small, too large, together with every setting that is forbidden.
 
 ## 10. Comparing two configs
 
@@ -256,6 +259,7 @@ pub enum Effect { Data, Links, Access, Cost, Check }
 | | A key of `encryption` removed, or another key under the same id. `encryption` turned on without `allow_plaintext`: the files that are there are not encrypted |
 | | `ttl` new or shorter: older objects expire at once, and `gc` deletes them |
 | `Links`: URLs, sessions or uploads stop working | `public` to `private`, `serve_orig` turned off, a variant or one of its formats is gone, `public_url`, `cookie` |
+| | `tiles` of a variant added, removed or with another size: URLs become 404, or are another part of the image while caches still have the old one |
 | | An issuer, one of its keys, a rule or an operation is gone. `any_param` turned off |
 | | `require_tenant` turned on. `session` turned off. An origin removed from `cors` |
 | `Access`: what was seen once cannot be taken back | `private` to `public`. `serve_orig` turned on in a public place: originals can contain GPS data |
@@ -263,7 +267,8 @@ pub enum Effect { Data, Links, Access, Cost, Check }
 | `Warn` | |
 |---|---|
 | `Data` | `allow_plaintext` turned off while `encryption` stays: files that are not encrypted cannot be read |
-| `Links` | Smaller `max_size` or `max_pixels`, fewer types in `allow`, `unknown: deny`: some uploads may now be refused |
+| `Links` | Smaller `max_size` or `max_pixels`, for images compared for each format, fewer types in `allow`, `unknown: deny`: some uploads may now be refused |
+| | `width` or `height` of a variant with `tiles`: images that are larger get other levels |
 | | Shorter `max_lifetime`: longer ones are 401 at once, also links and cookies that are already out. A warning, because it depends on what the backends use |
 | | `cors` with exact origins becomes `*`, which is without credentials: scripts can no longer send the cookie |
 | `Access` | `ttl` longer or removed: expired objects can be read again, if `gc` has not deleted them yet |

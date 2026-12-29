@@ -36,6 +36,9 @@ fn urls() {
         (image.template(), "{variant}"),
         (image.variant("small"), "small"),
         (image.variant("small.webp"), "small.webp"),
+        (image.variant("small@2_1_0"), "small@2_1_0"),
+        (image.variant("small@0_0_0.webp"), "small@0_0_0.webp"),
+        (image.tiles_info("small"), "small.json"),
         (image.orig(), "_orig"),
     ] {
         let url = url.unwrap();
@@ -124,9 +127,14 @@ fn checks() {
     let image = user.object(images, id()).unwrap();
     for name in ["large", "small.gif", "small.", "", "_orig", "small/x"] {
         unknown(image.variant(name).unwrap_err());
+        unknown(image.tiles_info(name).unwrap_err());
+    }
+    for name in ["small.webp", "small.json", "small@0_0_0"] {
+        unknown(image.tiles_info(name).unwrap_err());
     }
     let file = user.object(files, id()).unwrap();
     unknown(file.variant("small").unwrap_err());
+    unknown(file.tiles_info("small").unwrap_err());
     unknown(file.template().unwrap_err());
     file.orig().unwrap();
     let no_tenant = bucket.no_tenant().unwrap();

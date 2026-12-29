@@ -25,7 +25,7 @@ fn object(place: Place, media: MediaType, created: u64) -> ObjectId {
 }
 
 /// The query of a signed URL.
-fn sign(signer: &Signer, object: &ObjectId, name: UrlName, now: u64) -> String {
+pub fn sign(signer: &Signer, object: &ObjectId, name: UrlName, now: u64) -> String {
     let urls = Urls::new(&[(
         BUCKET,
         &moxyd_auth::PublicUrl {

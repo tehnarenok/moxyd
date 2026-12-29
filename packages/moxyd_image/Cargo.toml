@@ -6,7 +6,7 @@ license.workspace = true
 exclude = ["testdata/"]
 
 [features]
-# Exposes codecs and transforms to the benchmarks and the memory test.
+# Exposes codecs, transforms and a writer of test TIFF files to benchmarks and tests.
 internals = []
 
 [dependencies]
@@ -27,13 +27,16 @@ image = { version = "=0.25.10", default-features = false, features = ["gif", "jp
 # The version that `image` uses.
 moxcms = "=0.8.2"
 oxideav-webp = { version = "=0.4.0", default-features = false }
+# JPEG strips are decoded with `zune-jpeg`, and `zstd` would need C.
+tiff = { version = "=0.11.3", default-features = false, features = ["deflate", "lzw"] }
 # `std` is needed for threads. A HEIC that is not made of tiles is then decoded on
 # every core, whatever `set_num_threads` says.
 zune-heic = { version = "=0.5.3", default-features = false, features = ["std"] }
+# Used directly only for JPEG in TIFF.
+zune-jpeg = { version = "=0.5.19", default-features = false }
 # Not used directly, only pinned: the codecs behind `image` and `oxideav-webp`.
 image-webp = { version = "=0.2.5", default-features = false }
 oxideav-vp8 = { version = "=0.2.11", default-features = false }
-zune-jpeg = { version = "=0.5.19", default-features = false }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 libc = "0.2.191"
@@ -44,7 +47,19 @@ serde_json = "1.0.157"
 tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread", "test-util"] }
 
 [[test]]
+name = "tiff"
+required-features = ["internals"]
+
+[[test]]
 name = "memory"
+required-features = ["internals"]
+
+[[test]]
+name = "memory_tiles"
+required-features = ["internals"]
+
+[[test]]
+name = "memory_tiff"
 required-features = ["internals"]
 
 [[bench]]

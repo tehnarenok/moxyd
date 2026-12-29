@@ -25,6 +25,8 @@ pub struct ReadObject {
     pub size: u64,
     /// What `body` contains.
     pub range: Range<u64>,
+    /// For [`Storage::read_part`](super::Storage::read_part).
+    pub file: FileVersion,
     /// After an error the caller must drop the connection rather than end the
     /// response normally.
     pub body: BoxStream<'static, Result<Bytes>>,
@@ -36,6 +38,22 @@ impl fmt::Debug for ReadObject {
             .field("size", &self.size)
             .field("range", &self.range)
             .finish_non_exhaustive()
+    }
+}
+
+/// What is known about a file after it was opened.
+#[derive(Clone, Debug)]
+pub struct FileVersion {
+    key: ObjectKey,
+    path: String,
+    meta: Metadata,
+    /// `None` for an unencrypted file.
+    header: Option<Header>,
+}
+
+impl FileVersion {
+    pub fn key(&self) -> &ObjectKey {
+        &self.key
     }
 }
 
@@ -64,6 +82,20 @@ impl Requested {
 
     fn is_whole(self) -> bool {
         self.start == 0 && self.end.is_none()
+    }
+
+    /// How many stored bytes to read from the start, before the size is known.
+    /// `None` for all.
+    fn stored_start(self, encrypted: bool) -> Option<u64> {
+        /// Above every file. Not all servers take larger numbers.
+        const MAX_SIZE: u64 = 1 << 50;
+
+        let end = self.end.filter(|end| *end <= MAX_SIZE)?;
+        Some(match encrypted {
+            true => Layout::stored_start(end),
+            // The start always tells whether it is encrypted.
+            false => end.max(HEADER_LEN as u64),
+        })
     }
 
     fn clamp(self, size: u64) -> Result<Range<u64>> {
@@ -115,12 +147,15 @@ pub async fn read(
     requested: Requested,
 ) -> Result<ReadObject> {
     let path = key.path(&bucket.backend.prefix);
-    let whole = match requested.is_whole() {
-        true => bucket.backend.open_whole(&path).await?,
+    let start = match requested.start {
+        0 => {
+            let len = requested.stored_start(bucket.encryption);
+            bucket.backend.open_start(&path, len).await?
+        }
         // What to fetch depends on the size.
-        false => None,
+        _ => None,
     };
-    let (meta, whole) = match whole {
+    let (meta, start) = match start {
         Some((meta, bytes)) => (meta, Some(bytes)),
         None => (bucket.backend.stat(&path).await?, None),
     };
@@ -130,14 +165,58 @@ pub async fn read(
         path,
     };
 
-    read_file(file, whole, bucket, keys, key, requested).await
+    read_file(file, start, bucket, keys, key, requested).await
 }
 
-/// Starts over if the file was replaced after `file.meta` was taken. `whole` are
-/// the bytes of this version, if they are already on their way.
+pub async fn read_part(
+    bucket: &Bucket,
+    keys: &Keyring,
+    version: &FileVersion,
+    requested: Requested,
+) -> Result<ReadObject> {
+    let FileVersion {
+        key,
+        path,
+        meta,
+        header,
+    } = version;
+    let backend = &bucket.backend;
+    let read = async {
+        let plan = Plan::new(header.is_some(), meta.content_length(), requested)?;
+        let bytes = backend.open(path, meta, plan.stored.clone()).await?;
+        let cipher = header.as_ref();
+        let cipher = cipher.map(|header| keys.cipher(header, key.object.id, key.part.file_name()));
+        decode(
+            plan,
+            cipher.transpose()?,
+            StoredStream::new(bytes),
+            version.clone(),
+        )
+        .await
+    };
+    let result = read.await;
+
+    // A filesystem does not refuse. The file is open by now, so if the version is
+    // still the same, it was the right one.
+    let replaced = match &result {
+        Err(err) if err.is_version_mismatch() => true,
+        Ok(_) | Err(Error::Corrupted(_)) if !backend.pins(meta) => {
+            !is_same_version(meta, &backend.stat(path).await?)
+        }
+        _ => false,
+    };
+    match replaced {
+        true => Err(Error::Replaced),
+        false => result,
+    }
+}
+
+/// Starts over if the file was replaced after `file.meta` was taken. `start` are
+/// the bytes of this version that `requested` needs, if they are already on their
+/// way.
 async fn read_file(
     mut file: StoredFile<'_>,
-    mut whole: Option<StoredBytes>,
+    mut start: Option<StoredBytes>,
     bucket: &Bucket,
     keys: &Keyring,
     key: &ObjectKey,
@@ -145,7 +224,7 @@ async fn read_file(
 ) -> Result<ReadObject> {
     let mut attempt = 1;
     loop {
-        let err = match read_version(&file, whole.take(), bucket, keys, key, requested).await {
+        let err = match read_version(&file, start.take(), bucket, keys, key, requested).await {
             Err(err) if attempt < READ_ATTEMPTS => err,
             result => return result,
         };
@@ -175,7 +254,7 @@ fn is_same_version(a: &Metadata, b: &Metadata) -> bool {
 
 async fn read_version(
     file: &StoredFile<'_>,
-    whole: Option<StoredBytes>,
+    start: Option<StoredBytes>,
     bucket: &Bucket,
     keys: &Keyring,
     key: &ObjectKey,
@@ -187,17 +266,16 @@ async fn read_version(
     // bucket is set to, so that the usual case needs no extra round trip.
     let assumed = bucket.encryption;
     let plan = Plan::new(assumed, stored_size, requested);
-    let (header, body) = file.open_with_header(whole, plan.as_ref().ok()).await?;
+    let (header, body) = file.open_with_header(start, plan.as_ref().ok()).await?;
 
     let encrypted = header.starts_with(MAGIC);
     if bucket.encryption && !encrypted && !bucket.allow_plaintext {
         return Err(Error::UnexpectedPlaintext);
     }
-    let cipher = encrypted
-        .then(|| {
-            let header = Header::parse(&header)?;
-            keys.cipher(&header, key.object.id, key.part.file_name())
-        })
+    let header = encrypted.then(|| Header::parse(&header)).transpose()?;
+    let cipher = header
+        .as_ref()
+        .map(|header| keys.cipher(header, key.object.id, key.part.file_name()))
         .transpose()?;
 
     let (plan, body) = if encrypted == assumed {
@@ -209,7 +287,22 @@ async fn read_version(
         Some(body) => body,
         None => file.open(plan.stored.clone()).await?,
     };
+    let version = FileVersion {
+        key: key.clone(),
+        path: file.path.clone(),
+        meta: file.meta.clone(),
+        header,
+    };
+    decode(plan, cipher, body, version).await
+}
 
+/// `body` starts at `plan.stored`.
+async fn decode(
+    plan: Plan,
+    cipher: Option<FileCipher>,
+    body: StoredStream,
+    file: FileVersion,
+) -> Result<ReadObject> {
     let range = plan.range.clone();
     let body = match (cipher, plan.layout) {
         (Some(cipher), Some(layout)) => {
@@ -229,6 +322,7 @@ async fn read_version(
     Ok(ReadObject {
         size: plan.size,
         range,
+        file,
         body,
     })
 }
@@ -246,9 +340,9 @@ impl StoredFile<'_> {
         Ok(StoredStream::new(bytes))
     }
 
-    /// `whole`, or else the start of the file.
-    async fn open_start(&self, whole: Option<StoredBytes>, end: u64) -> Result<StoredStream> {
-        match whole {
+    /// `start`, or else the first bytes of the file.
+    async fn open_start(&self, start: Option<StoredBytes>, end: u64) -> Result<StoredStream> {
+        match start {
             Some(bytes) => Ok(StoredStream::new(bytes)),
             None => self.open(0..end).await,
         }
@@ -258,18 +352,18 @@ impl StoredFile<'_> {
     /// that starts at `plan.stored`.
     async fn open_with_header(
         &self,
-        whole: Option<StoredBytes>,
+        opened: Option<StoredBytes>,
         plan: Option<&Plan>,
     ) -> Result<(Bytes, Option<StoredStream>)> {
         let header_end = self.meta.content_length().min(HEADER_LEN as u64);
-        let header = async |whole| {
-            let mut stream = self.open_start(whole, header_end).await?;
+        let header = async |start| {
+            let mut stream = self.open_start(start, header_end).await?;
             stream.fill(header_end as usize).await?;
             Ok(stream.buf.split_to(header_end as usize).freeze())
         };
 
         let Some(plan) = plan else {
-            return Ok((header(whole).await?, None));
+            return Ok((header(opened).await?, None));
         };
         let Range { start, end } = plan.stored;
 
@@ -285,7 +379,7 @@ impl StoredFile<'_> {
         }
 
         // Close enough to the header to take both in one request.
-        let mut body = self.open_start(whole, end.max(header_end)).await?;
+        let mut body = self.open_start(opened, end.max(header_end)).await?;
         body.fill(header_end as usize).await?;
         let header = Bytes::copy_from_slice(&body.buf[..header_end as usize]);
         body.buf.advance(start as usize);
@@ -470,7 +564,15 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(object.size, 200_000);
+        let version = object.file;
         let body: Vec<Bytes> = object.body.try_collect().await.unwrap();
         assert_eq!(body.concat(), [2; 20_000]);
+
+        let part = storage.read_part(&version, 150_000..150_010).await.unwrap();
+        let body: Vec<Bytes> = part.body.try_collect().await.unwrap();
+        assert_eq!(body.concat(), [2; 10]);
+        write(vec![3; 200_001]).await.unwrap();
+        let replaced = storage.read_part(&version, 0..10).await;
+        assert!(matches!(replaced, Err(Error::Replaced)), "{replaced:?}");
     }
 }

@@ -7,6 +7,7 @@ use crate::{
     error::{Error, Result},
     formats::OutputFormat,
     math::div_round,
+    tiles::check_size,
 };
 
 /// Largest side that a config may ask for. Every output format can hold it.
@@ -161,6 +162,25 @@ impl TransformConfig {
         }
 
         self.quality.validate()
+    }
+
+    /// Whether tiles with this side can be made with these settings: a viewer
+    /// shows the whole image, so nothing may be cropped or added.
+    pub fn validate_tiles(&self, size: u32) -> Result<()> {
+        check_size(size)?;
+        for (name, used) in [
+            ("aspect", self.aspect.is_some()),
+            ("fit", self.fit.is_some()),
+            ("position", self.position.is_some()),
+            ("enlarge", self.enlarge.is_some()),
+        ] {
+            if used {
+                return Err(Error::config(format!(
+                    "`{name}` cannot be used together with `tiles`"
+                )));
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn target(&self) -> Option<Target> {
@@ -499,6 +519,29 @@ mod tests {
             json!({ "widht": 100 }),
         ] {
             assert!(parse(value.clone()).is_err(), "{value}");
+        }
+    }
+
+    #[test]
+    fn tiles_show_the_whole_image() {
+        for value in [
+            json!({}),
+            json!({ "width": 4000 }),
+            json!({ "width": 4000, "height": 3000, "quality": { "webp": 60 } }),
+            json!({ "background": "#000000" }),
+        ] {
+            let config = parse(value.clone()).unwrap();
+            assert!(config.validate_tiles(512).is_ok(), "{value}");
+            assert!(config.validate_tiles(127).is_err(), "{value}");
+        }
+        for value in [
+            json!({ "width": 800, "aspect": "16:9" }),
+            json!({ "width": 800, "height": 800, "fit": "inside" }),
+            json!({ "width": 800, "height": 800, "position": "top" }),
+            json!({ "width": 800, "enlarge": false }),
+        ] {
+            let config = parse(value.clone()).unwrap();
+            assert!(config.validate_tiles(512).is_err(), "{value}");
         }
     }
 

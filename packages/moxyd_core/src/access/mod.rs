@@ -14,7 +14,7 @@ use moxyd_types::{is_name, is_value};
 use uuid::Uuid;
 
 use crate::{
-    config::{self, Access, Files, Visibility},
+    config::{self, Access, Files, SourceLimit, Visibility},
     error::{Error, Result},
     read::{Choices, Content, Wanted},
     types,
@@ -60,8 +60,8 @@ struct Bucket {
 
 #[derive(Debug)]
 pub struct ImageRules {
-    pub max_size: u64,
-    pub max_pixels: u64,
+    pub max_size: SourceLimit,
+    pub max_pixels: SourceLimit,
     pub variants: HashMap<String, Arc<Choices>>,
 }
 
@@ -76,7 +76,8 @@ pub struct Opened {
 /// An allowed upload.
 #[derive(Debug)]
 pub struct AllowedUpload {
-    /// The smaller limit of the config and the token.
+    /// The smaller limit of the config and the token. For images, the one of the
+    /// config is the largest of all formats.
     pub max_size: u64,
     /// `None` if the token can be used until it expires.
     pub once: Option<TokenName>,
@@ -148,10 +149,7 @@ impl Rules {
             (UrlName::Orig, _) => Content::Orig,
             (UrlName::Variant(name), MediaType::Images) => {
                 let images = bucket.images.as_ref().ok_or(Error::NotFound)?;
-                Content::Variant {
-                    wanted: Wanted::new(name, &images.variants, accepted).ok_or(Error::NotFound)?,
-                    max_pixels: images.max_pixels,
-                }
+                images.open(name, accepted).ok_or(Error::NotFound)?
             }
             (UrlName::Variant(_), MediaType::Files) | (UrlName::Template, _) => {
                 return Err(Error::NotFound);
@@ -221,7 +219,10 @@ impl Rules {
             MediaType::Images => {
                 let images = bucket.images.clone().ok_or(Error::NotFound)?;
                 let serve_orig = access.serve_orig;
-                (images.max_size, UploadRules::Images { images, serve_orig })
+                (
+                    images.max_size.largest(),
+                    UploadRules::Images { images, serve_orig },
+                )
             }
         };
         Ok(AllowedUpload {
@@ -333,6 +334,17 @@ impl ImageRules {
             max_size: images.max_size,
             max_pixels: images.max_pixels,
             variants,
+        })
+    }
+
+    /// `None` if the config has no such variant.
+    fn open(&self, name: &str, accepted: &[OutputFormat]) -> Option<Content> {
+        if let Some(choices) = Choices::described_by(name, &self.variants) {
+            return Some(Content::TilesInfo(choices));
+        }
+        Some(Content::Variant {
+            wanted: Wanted::new(name, &self.variants, accepted)?,
+            max_pixels: self.max_pixels,
         })
     }
 }

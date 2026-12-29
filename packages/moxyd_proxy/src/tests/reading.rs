@@ -340,3 +340,72 @@ async fn unknown_place() {
     let answer = env.get(&path, &[("cookie", &cookie)]).await;
     assert_eq!(answer.header("cache-control"), "private, no-cache");
 }
+
+#[tokio::test]
+async fn tiles() {
+    use OutputFormat::{Jpeg, Webp};
+
+    let env = Env::with(|core, _| {
+        let mut zoom = variant(&[Webp, Jpeg], &[Webp, Jpeg]);
+        for output in zoom.outputs.values_mut().flatten() {
+            output.transform = TransformConfig::default();
+            output.tiles = Some(128);
+        }
+        let images = core.buckets.get_mut(SAFE).unwrap().images.as_mut();
+        images.unwrap().variants.insert("zoom".into(), zoom);
+    });
+    let uploaded = env.upload(SAFE, PUBLIC, "images", jpeg()).await.json();
+    let zoom = &uploaded["variants"]["zoom"];
+    assert_eq!(zoom["formats"], serde_json::json!(["webp", "jpeg"]));
+    assert_eq!(zoom["tiles"]["size"], 128);
+    assert_eq!(zoom["tiles"]["width"], uploaded["width"]);
+    assert_eq!(uploaded["variants"]["small"].get("tiles"), None);
+
+    let id = uploaded["id"].as_str().unwrap();
+    let image = format!("/safe/public/images/{id}");
+    let answer = env.get(&format!("{image}/zoom.json"), &[]).await;
+    assert_eq!(answer.status, 200);
+    assert_eq!(answer.header("content-type"), "application/json");
+    assert_eq!(answer.header("vary"), "Origin");
+    assert_eq!(answer.json(), *zoom);
+    answer.assert_common(false);
+    let tag = answer.header("etag");
+    let same = [("if-none-match", tag.as_str())];
+    let answer = env.get(&format!("{image}/zoom.json"), &same).await;
+    assert_eq!(answer.status, 304);
+
+    for (name, accept, mime, vary) in [
+        ("zoom@0_0_0.webp", "", "image/webp", "Origin"),
+        ("zoom@0_0_0", "image/webp", "image/webp", "Accept, Origin"),
+        ("zoom@0_0_0", "", "image/jpeg", "Accept, Origin"),
+    ] {
+        let path = format!("{image}/{name}");
+        let headers = [("accept", accept), ("range", "bytes=0-1")];
+        let answer = env.get(&path, &headers).await;
+        assert_eq!(answer.status, 200, "{name}");
+        assert_eq!(answer.header("content-type"), mime, "{name}");
+        assert_eq!(answer.header("vary"), vary, "{name}");
+        let length = answer.body.len().to_string();
+        assert_eq!(answer.header("content-length"), length);
+
+        // Without the storage, because the ETag is known.
+        let tag = answer.header("etag");
+        env.break_storage();
+        let headers = [("accept", accept), ("if-none-match", &tag)];
+        assert_eq!(env.get(&path, &headers).await.status, 304, "{name}");
+        env.repair_storage();
+    }
+    for name in [
+        "zoom",
+        "zoom.webp",
+        "zoom@0_1_0",
+        "zoom@9_0_0",
+        "zoom@00_0_0",
+        "zoom@0_0",
+        "small@0_0_0",
+        "small.json",
+    ] {
+        let answer = env.get(&format!("{image}/{name}"), &[]).await;
+        answer.assert_error(404, "not_found");
+    }
+}

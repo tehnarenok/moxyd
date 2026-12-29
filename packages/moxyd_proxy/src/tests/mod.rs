@@ -87,6 +87,7 @@ fn variant(formats: &[OutputFormat], png: &[OutputFormat]) -> Variant {
             },
             format,
             quality: None,
+            tiles: None,
         };
         formats.iter().map(output).collect()
     };
@@ -123,8 +124,8 @@ fn core_config(dir: &TempDir) -> CoreConfig {
         unknown: Unknown::Allow,
     };
     let images = Images {
-        max_size: 1 << 20,
-        max_pixels: 1_000_000,
+        max_size: (1 << 20).into(),
+        max_pixels: 1_000_000.into(),
         variants: HashMap::from([
             ("small".into(), variant(&[Webp, Jpeg], &[Webp, Png])),
             ("same".into(), variant(&[Webp, Jpeg], &[Webp, Jpeg])),

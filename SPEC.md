@@ -23,6 +23,7 @@ The first real use is a private family archive: photos and documents that must s
 | Tenant parameter | Optional value inside a tenant, e.g. a user id. Not declared in advance; there can be hundreds of thousands |
 | Object | One upload, identified by a UUIDv7 that **only the proxy generates** |
 | Variant | Named image transformation, stored in one or more formats |
+| Tiles | A variant that is cut into squares, in several sizes, for viewers of large images. See section 5 |
 
 ## 2. Config
 
@@ -181,6 +182,7 @@ buckets:
 - `cors` of a bucket **replaces** the one of the server, it does not add to it. An empty list allows no site. Tenants cannot override it.
 - `"*"` is allowed only in a bucket and only alone. In `server.cors` it is a config error.
 - `session` requires at least one exact origin for the bucket, its own or from the server.
+- `images.max_size` and `images.max_pixels` take one value or one per source format, such as `{ tiff: 500MiB, "*": 20MiB }`. Formats that are not listed get `"*"`, and without it the default. The largest `max_size` must fit into `limits.source_memory`, and the largest one except TIFF into `limits.upload_memory`.
 - `images.serve_orig` allows downloading original images. It is off by default and inherited from the bucket when absent in a tenant. When off, `_orig` returns 404 without a storage access. Originals in `files` are always available.
 - Invalid config stops startup. This includes unknown fields at any level: with a typo such as `encrypton: true`, files would otherwise be stored unencrypted without a warning.
 
@@ -197,6 +199,7 @@ buckets:
     _orig
     _meta
     <variant>_<fingerprint>.<format>
+    <variant>_<fingerprint>.tiles
 ```
 
 Example:
@@ -207,7 +210,7 @@ prod/moxyd_data/my-bucket/users/_images/01/a2/a9/95/01a2a995-da60-7…/123/_orig
 
 - Segments starting with `_` are set by moxyd, never by config: `_default` means no tenant, `_files` and `_images` are media types, and `_` alone means no parameter.
 - `aa/bb/cc/dd` are the first four bytes of the UUIDv7. They are a **time partition**, not a hash: one `dd` folder covers about 65.5 seconds.
-- `fingerprint` is a short hash of the variant settings, output format and pipeline version. Changing a variant produces new keys, so stale results are never served from storage. It never appears in URLs: clients use only variant names from the config, such as `small`.
+- `fingerprint` is a short hash of the variant settings, output format and pipeline version. Changing a variant produces new keys, so stale results are never served from storage. It never appears in URLs: clients use only variant names from the config, such as `small`. All tiles of an image are in one file for each format, see [`moxyd_image`](packages/moxyd_image/SPEC.md#5-tiles).
 
 `_meta` is a versioned, immutable record: bucket, tenant, parameter, detected type, size, SHA-256 of the content and image dimensions. If its bucket, tenant or parameter does not match the URL, the proxy returns 404. It is written last, so **an object exists only if `_meta` exists**.
 
@@ -252,6 +255,7 @@ There is no request for listing, and none to delete everything of one user. Back
 3. Generate the UUIDv7.
 4. Files: stream into `_orig`, then write `_meta`.
 5. Images: collect in memory and generate variants according to `mode`. A damaged image is refused before anything is stored. Then write `_orig` and the variants, and `_meta` last. A variant that is too large or fails to be stored does not fail the upload; it is generated on first request.
+6. TIFF files can have hundreds of megabytes, so they are not collected: stream into `_orig` like a file, then read the description of the image back and check it. If anything is wrong, delete the object. Variants with `sync` and `default_sync` are made right after the answer, and whoever asks for one earlier waits for it.
 
 ```json
 {
@@ -269,7 +273,9 @@ There is no request for listing, and none to delete everything of one user. Back
 
 For `files`, and for `images` with `serve_orig` on, the response also contains `"orig": "…/_orig"`. `files` have no `url_template` and no `variants`.
 
-**URL template.** The client replaces `{variant}` with the name of a variant, such as `small` or `small.webp`. A backend can store the template instead of one URL per variant. It must be replaced before the URL is parsed, because parsers escape the braces. Store it without a signature, since signatures expire.
+A variant with `tiles` has one more field, see section 5.
+
+**URL template.** The client replaces `{variant}` with the name of a variant, such as `small`, `small.webp` or `zoom@4_0_0.webp`. A backend can store the template instead of one URL per variant. It must be replaced before the URL is parsed, because parsers escape the braces. Store it without a signature, since signatures expire.
 
 A client can report a wrong id or a wrong template to the backend. The backend must check it before storing it, without a request: does the URL belong to moxyd, and to the expected bucket, tenant, parameter value and type? The SDK does this. To make sure that the object exists, it can also send `HEAD …/<type>/<id>`. A wrong id is harmless even without that: the parameter is part of the path, so another user's id returns 404. Other data from the browser, such as the dimensions, is not verified.
 
@@ -278,7 +284,7 @@ A client can report a wrong id or a wrong template to the backend. The backend m
 1. Parse the URL and check access.
 2. Compute expiry from the UUIDv7 and the TTL. Expired objects return 404 even if they are still stored.
 3. Answer `304` if `If-None-Match` matches, without a storage access.
-4. For a variant, read its file directly, without `_meta`: the path already holds the bucket, tenant and parameter, and the format gives the type. If the file is missing, load `_meta`, then generate, store and return it.
+4. For a variant, read its file directly, without `_meta`: the path already holds the bucket, tenant and parameter, and the format gives the type. If the file is missing, load `_meta`, then generate, store and return it. A tile is a part of its file: read the start with the index, and then the tile, if it was not already in there.
 5. For `_orig`, load `_meta` for the type, in parallel with the file.
 
 ### Response headers
@@ -329,7 +335,7 @@ A client can report a wrong id or a wrong template to the backend. The backend m
 | 400 | Malformed request, or no tenant while `require_tenant` is on |
 | 401 | Token or signature missing, invalid or expired |
 | 403 | Token or signature valid but does not cover the request |
-| 404 | Unknown, deleted or expired object; unknown bucket, tenant or variant; image original with `serve_orig` off |
+| 404 | Unknown, deleted or expired object; unknown bucket, tenant or variant; a tile outside of the image; image original with `serve_orig` off |
 | 405 | Method not supported for this URL |
 | 408 | Upload too slow |
 | 409 | The write token was already used, and there is no answer to repeat. The client needs a new token |
@@ -358,9 +364,87 @@ A client can report a wrong id or a wrong template to the backend. The backend m
 
 - EXIF orientation is applied and metadata is stripped from variants. `_orig` is stored untouched, including any GPS data, so enabling `serve_orig` exposes it.
 - Transparent images are flattened onto `background` for JPEG, white by default. Animated images use the first frame.
-- Inputs: JPEG, PNG, GIF, WebP, HEIC. SVG is not supported.
+- Inputs: JPEG, PNG, GIF, WebP, HEIC, TIFF. SVG is not supported. What a TIFF may contain is in the [spec of `moxyd_image`](packages/moxyd_image/SPEC.md#tiff).
 - **Missing variants wait in a line.** A page with a hundred new images gets all of them, one after another, and not an error for most. Who waits holds no memory. After `variant_wait` the answer is 503, but the image is still made, so a reload shows it.
 - Pixel limits are checked before decoding. One queue per process limits memory and parallel jobs. Concurrent requests for one variant share one generation per process. Replicas may duplicate work; the result is the same key.
+
+**Tiles.** To look at a large image, such as a scanned map, in a viewer that loads only what is on the screen:
+
+```yaml
+limits:
+  source_memory: 512MiB          # must hold the largest original
+image_processing:
+  max_memory: 2GiB               # one image gets half of it, enough for 200 megapixels
+
+buckets:
+  maps:
+    storage: main
+    images:
+      enabled: true
+      max_size:   { tiff: 500MiB, "*": 20MiB }
+      max_pixels: { tiff: 200000000, "*": 50000000 }
+      variants:
+        small: { width: 128, height: 128, mode: default_sync, formats: { "*": [webp] } }
+        zoom:
+          tiles: 512             # side of a tile in pixels, 128 to 1024
+          mode: default_sync
+          formats: { "*": [webp] }
+```
+
+- `mode`, `formats`, `quality` and `background` work as in other variants. With `width` or `height` the image is not cut larger than this, otherwise the largest level has the size of the original. `aspect`, `fit`, `position` and `enlarge` are config errors: a viewer shows the whole image.
+- We recommend 512. With 256 there are four times as many requests.
+- **All tiles are made together.** With `lazy`, the first request for any tile makes all of them, and first waits until the original is read. If that takes longer than `variant_wait`, the answer is 503, while the work goes on. For large scans use `default_sync`.
+- **Another size of tiles needs another name of the variant,** for example `zoom2`. The URLs of tiles stay the same, but show other parts of the image, and browsers and CDNs keep the old ones for `max_age`. The same is true for `width` and `height`, if there are images larger than that. `moxyd config diff` reports both.
+- **Tiles are cut for one image at a time,** so that several scans do not hold up ordinary images. For this, `max_jobs` must be at least 2. The default is one less than the CPU cores, so with 1 or 2 cores there is only one thread, and all other images wait until a scan is done.
+
+One tile is `<z>_<x>_<y>` after the name of the variant:
+
+```
+GET /moxyd/<bucket>/<scope>/images/<id>/zoom@<z>_<x>_<y>.webp
+```
+
+- `z` is the level. 0 is the whole image in one tile, and every next level is twice as large. The last one is `max_zoom`.
+- `x` is the column from the left and `y` the row from the top, both from 0. Numbers have no leading zeros, so that a tile has one URL.
+- Tiles at the right and at the bottom can be smaller.
+- Without `.webp`, `Accept` decides, as for every variant.
+- 404: a tile outside of the image, `zoom` without a tile, and a tile of a variant without `tiles`. The file with all tiles is never sent.
+
+A photo with 4284×5712 pixels and `tiles: 512`:
+
+| z | Size | Tiles |
+|---|---|---|
+| 0 | 268×357 | 1 |
+| 1 | 536×714 | 2×2 |
+| 2 | 1071×1428 | 3×3 |
+| 3 | 2142×2856 | 5×6 |
+| 4 | 4284×5712 | 9×12 |
+
+**The address is one name of a variant,** so `url_template`, tokens and cookies work as always, and one signature for the template (`for=variants`) opens all tiles. A signature for `zoom` alone does not.
+
+The answer of an upload has what a viewer needs:
+
+```json
+"variants": {
+  "zoom": {
+    "formats": ["webp"],
+    "tiles": { "size": 512, "max_zoom": 4, "width": 4284, "height": 5712 }
+  }
+}
+```
+
+`GET …/images/<id>/zoom.json` returns the same object for an image that is already there. It makes no tiles. For other variants it is 404.
+
+```js
+OpenSeadragon({
+  id: "viewer",
+  tileSources: {
+    width: 4284, height: 5712, tileSize: 512, maxLevel: 4,
+    getTileUrl: (z, x, y) => urlTemplate.replace("{variant}", `zoom@${z}_${x}_${y}.webp`),
+  },
+});
+```
+
+A viewer asks for 10–20 tiles at once. Browsers open only 6 connections with HTTP/1.1, so the reverse proxy should speak HTTP/2.
 
 **Codecs.** v1 is pure Rust, with no C dependencies. Decoders and encoders sit behind traits.
 
@@ -370,6 +454,7 @@ A client can report a wrong id or a wrong template to the backend. The backend m
 | GIF | `image`, first frame | no |
 | WebP | `image` | `oxideav-webp` (lossy, default effort, no default features) |
 | HEIC | `zune-heic` | no |
+| TIFF | `tiff`, first image. JPEG inside of it: `zune-jpeg` | no |
 
 - Colors are converted to sRGB using the embedded profile. iPhone photos are usually Display P3.
 - **WebP encoder.** `oxideav-webp` matches libwebp in size and quality in our measurements and takes about 1.4 s for a 12-megapixel image on one thread, against 1.0 s for libwebp. Fallback if it causes trouble: `webp` (libwebp, needs a C compiler). Rejected: `webp-rust` (slow, returns errors for some ordinary images), `zenwebp` (AGPL or commercial), `heifer-webp-enc` (first released on 2026-12-24).
@@ -630,7 +715,7 @@ The file has the format above, with a uuid of zeros, the file name `_key` and th
 
 **Operation**
 
-- **moxyd needs a reverse proxy for TLS, and it should buffer requests**: receive an upload completely before it passes it on. Otherwise slow clients hold memory of moxyd, and can use up `upload_memory` and `file_uploads`. nginx does it by default (`proxy_request_buffering on`), Caddy and Traefik only if it is turned on.
+- **moxyd needs a reverse proxy for TLS, and it should buffer requests**: receive an upload completely before it passes it on. Otherwise slow clients hold memory of moxyd, and can use up `upload_memory` and `file_uploads`, which TIFF files need too. nginx does it by default (`proxy_request_buffering on`), Caddy and Traefik only if it is turned on.
 - One upload of a file to S3 collects 5 MiB in memory, so `file_uploads: 32` is at most 160 MiB. A file can have up to about 48 GiB.
 - Graceful shutdown (in `moxyd_proxy`): on SIGTERM, stop accepting requests, finish the current ones within a time limit, then exit.
 - Logs as JSON, and OpenTelemetry logs and traces, exported over OTLP. Metrics are recorded, their export comes later. All of them are listed in the [spec of `moxyd_cli`](packages/moxyd_cli/SPEC.md), section 6. Tokens, signatures and keys never appear in them.

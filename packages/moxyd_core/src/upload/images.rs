@@ -5,12 +5,12 @@ use std::{
 
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt, future::join, stream};
-use moxyd_image::{ImageInfo, Job, Processed, probe};
+use moxyd_image::{ImageInfo, Job, Processed, SourceFormat, Tiles, detect, plan, probe};
 use moxyd_storage::{BoxError, ObjectId, Part, TokenName};
 use tokio::time::timeout;
 use tracing::{Instrument, info_span};
 
-use super::{Input, MediaInfo, Uploaded, UploadedVariant};
+use super::{Input, MediaInfo, TilesInfo, Uploaded, UploadedVariant};
 use crate::{
     Inner,
     access::ImageRules,
@@ -21,8 +21,18 @@ use crate::{
     types,
 };
 
+/// Enough to recognise every usual image. The memory for it is taken right after
+/// that, so a slow client gets `Busy` early.
+const IMAGE_HEAD_LEN: usize = 64;
+
+enum Received {
+    Everything(Bytes),
+    /// The rest is still to be read.
+    Start(Bytes),
+}
+
 /// A variant that is made at the upload.
-struct Made {
+pub(super) struct Made {
     choices: Arc<Choices>,
     candidate: Arc<Candidate>,
 }
@@ -47,36 +57,42 @@ impl Inner {
         size: Option<u64>,
         mut input: Input,
     ) -> Result<Uploaded> {
-        let data = timeout(
-            self.limits.image_upload_timeout,
-            self.collect(size, &mut input),
-        )
-        .instrument(info_span!("receive body"))
-        .await
-        .map_err(|_| Error::Timeout)??;
+        let receive = async {
+            let is_enough = |head: &[u8]| head.len() >= IMAGE_HEAD_LEN && detect(head).is_some();
+            let head = input.head(is_enough).await?;
+            let format = detect(&head).ok_or(Error::TypeNotAllowed)?;
+            input.limit(images.max_size.get(format), size)?;
+            match format {
+                SourceFormat::Tiff => Ok::<_, Error>(Received::Start(head)),
+                _ => {
+                    let data = self.collect(size, head, &mut input).await?;
+                    Ok(Received::Everything(data))
+                }
+            }
+        };
+        let received = timeout(self.limits.image_upload_timeout, receive)
+            .instrument(info_span!("receive body"))
+            .await
+            .map_err(|_| Error::Timeout)??;
+        let data = match received {
+            Received::Everything(data) => data,
+            Received::Start(head) => {
+                return self
+                    .upload_tiff(object, images, serves_orig, token, head, input)
+                    .await;
+            }
+        };
         let (size, hash) = input.finish();
 
         let source = probe(&data)?;
-        if source.pixels() > images.max_pixels {
+        if source.pixels() > images.max_pixels.get(source.format) {
             return Err(Error::TooLarge);
         }
         let content_type = types::of_source(source.format).mime;
 
-        let made: Vec<_> = images
-            .variants
-            .values()
-            .flat_map(|choices| {
-                let candidates = choices.at_upload(&source, &self.processor);
-                candidates.into_iter().map(|candidate| Made {
-                    choices: choices.clone(),
-                    candidate,
-                })
-            })
-            .collect();
+        let made = self.made_at_upload(images, &source);
         let outcome = Mutex::new(Outcome::default());
-        let processed = self
-            .process(&object, &data, images.max_pixels, &made, &outcome)
-            .await?;
+        let processed = self.process(&object, &data, &made, &outcome).await?;
 
         let meta = Meta::new(&object, content_type, size, hash, source.into());
         let stored = async {
@@ -85,18 +101,16 @@ impl Inner {
             self.finish(&object, &meta, token).await
         };
         if let Err(err) = stored.await {
-            let clean_up = async {
-                self.store.clean_up(&object).await;
-                Ok(())
-            };
-            let _ = self
-                .store
-                .in_time(&key(&object, Part::Orig), clean_up)
-                .await;
+            self.remove_failed(&object).await;
             return Err(err);
         }
         let outcome = outcome.into_inner().unwrap_or_else(PoisonError::into_inner);
-        self.make_missing(&object, images, made, meta, &outcome);
+        if outcome.was_busy {
+            let missing = made
+                .into_iter()
+                .filter(|made| !outcome.stored.contains(&made.candidate.file));
+            self.make_later(&object, images, missing, meta);
+        }
 
         Ok(Uploaded {
             object,
@@ -112,35 +126,40 @@ impl Inner {
         })
     }
 
-    /// Variants that were left out because there was too much to do. They read the
-    /// original from the storage again, so nothing is held while they wait.
-    fn make_missing(
+    pub(super) async fn remove_failed(&self, object: &ObjectId) {
+        let clean_up = async {
+            self.store.clean_up(object).await;
+            Ok(())
+        };
+        let key = key(object, Part::Orig);
+        let _ = self.store.in_time(&key, 0, clean_up).await;
+    }
+
+    /// Variants that the upload does not make itself. They read the original from
+    /// the storage, so nothing is held while they wait.
+    pub(super) fn make_later(
         self: &Arc<Self>,
         object: &ObjectId,
         images: &ImageRules,
-        made: Vec<Made>,
+        variants: impl IntoIterator<Item = Made>,
         meta: Meta,
-        outcome: &Outcome,
     ) {
-        if !outcome.was_busy {
-            return;
-        }
         let meta = Arc::new(meta);
-        for Made { choices, candidate } in made {
-            if !outcome.stored.contains(&candidate.file) {
-                self.generate_later(Generation {
-                    object: object.clone(),
-                    candidate,
-                    choices,
-                    max_pixels: images.max_pixels,
-                    meta: Some(meta.clone()),
-                });
-            }
+        for Made { choices, candidate } in variants {
+            self.generate_later(Generation {
+                object: object.clone(),
+                candidate,
+                choices,
+                max_pixels: images.max_pixels,
+                meta: Some(meta.clone()),
+            });
         }
     }
 
-    async fn collect(&self, size: Option<u64>, input: &mut Input) -> Result<Bytes> {
+    async fn collect(&self, size: Option<u64>, head: Bytes, input: &mut Input) -> Result<Bytes> {
         let mut buffer = self.upload_memory.buffer(size)?;
+        buffer.push(&head)?;
+        drop(head);
         while let Some(bytes) = input.next().await? {
             buffer.push(&bytes)?;
         }
@@ -153,7 +172,6 @@ impl Inner {
         &self,
         object: &ObjectId,
         data: &Bytes,
-        max_pixels: u64,
         made: &[Made],
         outcome: &Mutex<Outcome>,
     ) -> Result<Option<Processed>> {
@@ -165,7 +183,8 @@ impl Inner {
                 .iter()
                 .map(|made| made.candidate.output.clone())
                 .collect(),
-            max_pixels,
+            // Already checked, with the limit of its format.
+            max_pixels: u64::MAX,
         };
         match self
             .processor
@@ -247,8 +266,10 @@ impl Inner {
 
     async fn write_part(&self, object: &ObjectId, part: Part, chunks: Vec<Bytes>) -> Result<()> {
         let key = key(object, part);
+        let size = chunks.iter().map(|chunk| chunk.len() as u64).sum();
         let body = stream::iter(chunks.into_iter().map(Ok::<_, BoxError>));
-        self.store.in_time(&key, self.store.write(&key, body)).await
+        let write = self.store.write(&key, body);
+        self.store.in_time(&key, size, write).await
     }
 
     pub(super) fn list_variants(
@@ -258,19 +279,46 @@ impl Inner {
     ) -> Vec<UploadedVariant> {
         let mut variants: Vec<_> = images
             .variants
-            .iter()
-            .map(|(name, choices)| UploadedVariant {
-                name: name.clone(),
-                formats: choices
-                    .for_image(source, &self.processor)
-                    .iter()
-                    .map(|candidate| candidate.output.format)
-                    .collect(),
-            })
-            .filter(|variant| !variant.formats.is_empty())
+            .values()
+            .filter_map(|choices| self.describe(choices, source))
             .collect();
         variants.sort_by(|a, b| a.name.cmp(&b.name));
         variants
+    }
+
+    /// `None` if this image cannot become any format of the variant.
+    pub fn describe(&self, choices: &Choices, source: &ImageInfo) -> Option<UploadedVariant> {
+        let candidates = choices.for_image(source, &self.processor);
+        // All formats have the same size and the same tiles.
+        let output = &candidates.first()?.output;
+        let tiles = output.tiles.and_then(|size| {
+            let tiles = Tiles::new(size, plan(source, output).ok()?);
+            Some(TilesInfo {
+                size,
+                max_zoom: tiles.max_zoom(),
+                width: tiles.width,
+                height: tiles.height,
+            })
+        });
+        Some(UploadedVariant {
+            name: choices.name.clone(),
+            formats: candidates
+                .iter()
+                .map(|candidate| candidate.output.format)
+                .collect(),
+            tiles,
+        })
+    }
+
+    pub(super) fn made_at_upload(&self, images: &ImageRules, source: &ImageInfo) -> Vec<Made> {
+        let made = images.variants.values().flat_map(|choices| {
+            let candidates = choices.at_upload(source, &self.processor);
+            candidates.into_iter().map(|candidate| Made {
+                choices: choices.clone(),
+                candidate,
+            })
+        });
+        made.collect()
     }
 }
 

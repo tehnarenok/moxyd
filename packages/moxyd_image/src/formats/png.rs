@@ -6,7 +6,7 @@ use image::{
 };
 
 use super::{
-    Decoded, Decoder, Encoder, Header, OutputFormat, SourceFormat,
+    Decoded, Decoder, Encoder, Header, MAX_PROFILE, OutputFormat, SourceFormat,
     common::{self, decode_error},
     memory,
 };
@@ -16,7 +16,7 @@ use crate::{
 };
 
 /// Compressed profiles and texts may not grow beyond this.
-const MAX_METADATA: u64 = 16 << 20;
+const MAX_METADATA: u64 = MAX_PROFILE as u64;
 /// Bytes per pixel, measured plus 10%. See `benches/constants.rs`. The encoder
 /// collects the compressed data twice, in growing buffers.
 const ENCODE: f64 = 10.0;

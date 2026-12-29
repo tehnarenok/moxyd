@@ -99,6 +99,10 @@ impl Storage {
     /// `..` reads everything.
     pub async fn read(&self, key: &ObjectKey, range: impl RangeBounds<u64>) -> Result<ReadObject>;
 
+    /// Another part of a file that `read` has opened, with one request. `Replaced`
+    /// if it is not the same file any more.
+    pub async fn read_part(&self, file: &FileVersion, range: impl RangeBounds<u64>) -> Result<ReadObject>;
+
     /// Which object has used a write token that works once.
     pub async fn token_use(&self, bucket: &str, token: &TokenName) -> Result<TokenUse>;
     /// Marks it as used by this object. `false` if it was used before.
@@ -118,6 +122,7 @@ pub enum TokenUse { Unused, Unknown, By(Uuid) }
 pub struct ReadObject {
     pub size: u64,                // full plaintext size
     pub range: Range<u64>,        // what `body` contains
+    pub file: FileVersion,        // for `read_part`: size, version, header of the encryption
     pub body: BoxStream<'static, Result<Bytes>>,
 }
 ```
@@ -143,10 +148,12 @@ pub struct ReadObject {
 
 - The range is clamped to the size. A start at or beyond the end returns `RangeNotSatisfiable`, except for a full read of an empty file.
 - The first chunk is decrypted before `read` returns. A missing file, unknown key or damaged start is therefore an ordinary error, not a broken stream.
-- **On S3 a whole file takes one request.** The answer to `GET` already has the size and the version (`ETag`), so nothing is asked before. A range takes a `HEAD` first, because what to fetch of an encrypted file depends on its size. The filesystem always asks first, it costs nothing there.
+- **On S3 a whole file takes one request.** The answer to `GET` already has the size and the version (`ETag`), so nothing is asked before. So does a range that starts at 0; if the file is shorter, it is read to its end. Any other range takes a `HEAD` first, because what to fetch of an encrypted file depends on its size. The filesystem always asks first, it costs nothing there.
 - If this one request fails, or its answer does not start within 5 seconds, the read goes on with `HEAD` and the usual attempts. If the connection breaks later, only the rest is requested, with `If-Match`: two versions of a file are never put together. The repeated requests of OpenDAL cannot do this, because they do not know the version of the first answer.
 - If the file is replaced before the first chunk is decrypted, the read starts over, up to 3 attempts in total. S3 reports a replaced file itself through `If-Match`. On a filesystem it looks like `Corrupted`, so the size and modification time are compared again before that error is returned.
 - Damage found later is an error inside `body`. The HTTP response has already started, so the caller must drop the connection rather than end it normally.
+
+- **`read_part`** needs no `HEAD` and not the header again, because `FileVersion` has them. It asks with `If-Match`, so both parts are always from the same file. If it was replaced in between: `Replaced`, and the caller starts again.
 
 ### delete
 
@@ -249,6 +256,7 @@ pub struct BucketConfig {
 | `UnknownBucket` | Bucket is not in the config |
 | `NotFound` | No such file |
 | `RangeNotSatisfiable { size }` | Range starts beyond the end |
+| `Replaced` | `read_part`: the file is another one by now |
 | `Corrupted` | Bad header, impossible size or failed tag |
 | `UnsupportedVersion { version }` | Written by a newer moxyd, or the version byte is damaged |
 | `UnknownEncryptionKey { key_id }` | File uses a key missing from the config |
@@ -271,7 +279,7 @@ When a file is read, a wrong master key under a known id cannot be told apart fr
 - **Wrong key:** another key under the same id, a new id, a storage from before there were such files, many starts at once with the same and with different keys, an unfinished file. `check` never writes.
 - **Used tokens:** 50 at once have one winner, files without a valid id, another bucket of the same storage.
 - **File replaced during a read:** the read starts over and returns the new version.
-- **Requests to S3** (`tests/requests.rs`), with a server that can fail: one `GET` for a whole file and for a missing one; a range asks for the size first; after a broken connection only the rest is requested, and not if the file is another one by then; a failed request is repeated.
+- **Requests to S3** (`tests/requests.rs`), with a server that can fail: one `GET` for a whole file and for a missing one; the start of a file and another part of it take one each, with and without encryption; another range asks for the size first; after a broken connection only the rest is requested, and not if the file is another one by then; a failed request is repeated.
 - **Objects:** all of a bucket or a tenant, without unfinished uploads and foreign files.
 - **Delete:** all parts are gone, a repeat succeeds, neighbouring objects are untouched.
 - The same suite runs against the filesystem and an S3-compatible server.

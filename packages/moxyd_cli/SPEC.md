@@ -322,6 +322,8 @@ GET
 
 | Span | Waits for | Setting |
 |---|---|---|
+| `wait for other tiles` | The tiles of another image. Only for variants with `tiles` | – |
+| `wait for another large original` | Only if this one needs more than half of the memory | `limits.source_memory` |
 | `wait for a turn` | Another variant to be finished | `image_processing.max_jobs` |
 | `wait for a place` | The queue, together with uploads | `image_processing.max_queue` |
 | `wait for memory of the original` | | `limits.source_memory` |
@@ -331,6 +333,7 @@ GET
 - `make variant` belongs to the first request that needs the variant, or to the upload if there was too much to do. It goes on if the client goes away. **All requests that wait for it have a link to it** in `wait for variant`, because they can be in other traces.
 - `upload` also goes on without the client, after the last byte.
 - `storage read` ends with the first bytes. The rest is read while it is sent, as fast as the client is. `storage write` of a file lasts as long as the client sends.
+- `encode` of a variant with tiles has the field `tiles`: how many it made.
 - `decode` and `encode` have the field `threads`: how many of them the image got, see `image_processing.max_job_threads`.
 - All are at `info`, so they are exported by default.
 
@@ -345,7 +348,7 @@ GET
 | `moxyd.upload.active` | counter | – | Now |
 | `moxyd.variant.reads` | monotonic_counter | `bucket`, `variant`, `source` | `storage`, or `made` if somebody had to wait for it |
 | `moxyd.variant.duration_ms` | histogram | `bucket`, `variant`, `result` | Making one after the upload, with all waiting. `made`, `busy`, `failed` and others |
-| `moxyd.variant.wait_ms` | histogram | – | For a turn |
+| `moxyd.variant.wait_ms` | histogram | – | For a turn, with the waits for other tiles and for another large original |
 | `moxyd.variant.waiting` | counter | – | Now without a turn. The limit is `limits.max_waiting_variants` |
 | `moxyd.image.jobs` | monotonic_counter | `result` | `ok`, `refused`, `busy`, `failed` |
 | `moxyd.image.queued` | counter | – | Images in the queue or in work now. The limit is `image_processing.max_queue` |

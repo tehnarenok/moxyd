@@ -15,7 +15,8 @@ use image::{
 use moxcms::ColorProfile;
 use moxyd_image::{
     Aspect, Background, BoxError, Error, Fit, ImageInfo, ImageProcessor, Job, Limits, Output,
-    OutputFormat, Position, SourceFormat, TransformConfig, detect, fingerprint, plan, probe,
+    OutputFormat, Position, SourceFormat, Tile, TileIndex, Tiles, TransformConfig, detect,
+    fingerprint, plan, probe,
 };
 
 const RED: [u8; 3] = [200, 30, 40];
@@ -75,6 +76,7 @@ fn output(transform: TransformConfig, format: OutputFormat) -> Output {
     Output {
         transform,
         format,
+        tiles: None,
         quality: match format {
             OutputFormat::Png => None,
             _ => Some(95),
@@ -843,6 +845,13 @@ fn small_files() -> Vec<(&'static str, Vec<u8>)> {
         ("transparent webp", lossy(&transparent)),
         ("heic", fixture("small.heic")),
         ("transparent heic", fixture("alpha.heic")),
+        ("tiff", fixture("tiff/lzw_strips.tif")),
+        ("tiff of tiles", fixture("tiff/lzw_big_tiles_rgba16.tif")),
+        (
+            "tiff of planes",
+            fixture("tiff/deflate_planar_tiles_cmyk.tif"),
+        ),
+        ("jpeg in tiff", fixture("tiff/jpeg_tiles.tif")),
     ]
 }
 
@@ -1087,6 +1096,7 @@ async fn refuses_invalid_jobs() {
             transform: config,
             format,
             quality,
+            tiles: None,
         };
         assert!(matches!(
             run(vec![output], 10_000).await,
@@ -1198,6 +1208,7 @@ async fn threads_do_not_change_the_result() {
                     },
                     format: OutputFormat::Webp,
                     quality: None,
+                    tiles: None,
                 }],
                 max_pixels: u64::MAX,
             };
@@ -1213,6 +1224,171 @@ async fn threads_do_not_change_the_result() {
     }
 }
 
+// ------------------------------------------------------------------ tiles
+
+fn tiled(transform: TransformConfig, format: OutputFormat, size: u32) -> Output {
+    Output {
+        tiles: Some(size),
+        ..output(transform, format)
+    }
+}
+
+/// The file with all tiles, on so many threads.
+async fn encode_tiles(data: &[u8], output: Output, threads: usize) -> Vec<u8> {
+    let processor = ImageProcessor::new(Limits {
+        max_jobs: 8,
+        max_job_threads: Some(threads),
+        max_memory: 2 << 30,
+        ..Limits::default()
+    });
+    let planned = plan(&probe(data).unwrap(), &output).unwrap();
+    let job = Job {
+        outputs: vec![output],
+        max_pixels: u64::MAX,
+    };
+    let processed = processor.unwrap().process(chunks(data), job).await.unwrap();
+    let image = processed.images.boxed().next().await.unwrap().unwrap();
+    assert_eq!((image.width, image.height), planned);
+    let body = image.body.try_collect::<Vec<_>>().await.unwrap().concat();
+    assert_eq!(body.len() as u64, image.size);
+    body
+}
+
+fn tile(file: &[u8], index: &TileIndex, z: u32, x: u32, y: u32) -> Option<DynamicImage> {
+    let range = index.find(Tile { z, x, y })?;
+    let data = &file[range.start as usize..range.end as usize];
+    Some(image::load_from_memory(data).unwrap())
+}
+
+/// All tiles of a level next to each other.
+fn put_together(file: &[u8], z: u32) -> RgbaImage {
+    let index = TileIndex::read(file, file.len() as u64).unwrap();
+    let size = index.tiles().size;
+    let mut rows = Vec::new();
+    for y in 0.. {
+        let row: Vec<_> = (0..)
+            .map_while(|x| tile(file, &index, z, x, y))
+            .map(|tile| tile.to_rgba8())
+            .collect();
+        if row.is_empty() {
+            break;
+        }
+        rows.push(row);
+    }
+    let width = rows[0].iter().map(|tile| tile.width()).sum();
+    let height = rows.iter().map(|row| row[0].height()).sum();
+    RgbaImage::from_fn(width, height, |x, y| {
+        let tile = &rows[(y / size) as usize][(x / size) as usize];
+        *tile.get_pixel(x % size, y % size)
+    })
+}
+
+#[tokio::test]
+async fn tiles_put_together_are_the_image() {
+    for name in ["detailed.jpg", "transparent.png"] {
+        let source = testdata(name);
+        let width = || TransformConfig {
+            width: Some(700),
+            ..Default::default()
+        };
+        let whole = process(&source, png(width())).await.to_rgba8();
+        let file = encode_tiles(&source, tiled(width(), OutputFormat::Png, 200), 2).await;
+
+        let index = TileIndex::read(&file, file.len() as u64).unwrap();
+        assert_eq!(index.format(), OutputFormat::Png);
+        assert_eq!(
+            (index.tiles().width, index.tiles().height),
+            whole.dimensions()
+        );
+        let max_zoom = index.tiles().max_zoom();
+        assert!(put_together(&file, max_zoom) == whole, "{name}");
+
+        // Every smaller level shows the same picture.
+        for z in 0..max_zoom {
+            let level = put_together(&file, z);
+            let shrink = 1 << (max_zoom - z);
+            let (width, height) = whole.dimensions();
+            let size = (width.div_ceil(shrink), height.div_ceil(shrink));
+            assert_eq!(level.dimensions(), size, "{name}");
+        }
+        assert!(put_together(&file, 0).width() <= 200);
+    }
+
+    let file = encode_tiles(
+        &to_png(&quarters(1000, 1000)),
+        tiled(TransformConfig::default(), OutputFormat::Jpeg, 128),
+        2,
+    )
+    .await;
+    for z in 0..=3 {
+        assert_quarters(&put_together(&file, z).into(), 5);
+    }
+}
+
+#[tokio::test]
+async fn threads_do_not_change_tiles() {
+    for (name, format) in [
+        ("detailed.jpg", OutputFormat::Webp),
+        ("transparent.png", OutputFormat::Webp),
+        ("transparent.png", OutputFormat::Jpeg),
+    ] {
+        let source = testdata(name);
+        let make = |threads| {
+            let config = TransformConfig {
+                width: Some(1000),
+                ..Default::default()
+            };
+            encode_tiles(&source, tiled(config, format, 256), threads)
+        };
+        let one = make(1).await;
+        for threads in [2, 8] {
+            assert!(make(threads).await == one, "{name} on {threads} threads");
+        }
+    }
+}
+
+#[tokio::test]
+async fn tiles_have_no_limit_of_the_format() {
+    let panorama = to_png(&RgbImage::from_pixel(17_000, 300, Rgb(RED)));
+    let output = tiled(TransformConfig::default(), OutputFormat::Webp, 512);
+    let file = encode_tiles(&panorama, output, 2).await;
+    let tiles = TileIndex::read(&file, file.len() as u64).unwrap().tiles();
+    assert_eq!(tiles, Tiles::new(512, (17_000, 300)));
+    assert_eq!(put_together(&file, 6).dimensions(), (17_000, 300));
+}
+
+#[tokio::test]
+async fn tiles_stay_within_both_sides() {
+    let source = to_png(&quarters(1000, 500));
+    for (width, height, expected) in [
+        (Some(400), None, (400, 200)),
+        (None, Some(100), (200, 100)),
+        (Some(400), Some(100), (200, 100)),
+        (Some(4000), Some(4000), (1000, 500)),
+        (None, None, (1000, 500)),
+    ] {
+        let config = TransformConfig {
+            width,
+            height,
+            ..Default::default()
+        };
+        let output = tiled(config, OutputFormat::Png, 128);
+        let file = encode_tiles(&source, output, 1).await;
+        let tiles = TileIndex::read(&file, file.len() as u64).unwrap().tiles();
+        assert_eq!(tiles, Tiles::new(128, expected));
+    }
+
+    for (config, size) in [
+        (TransformConfig::default(), 127),
+        (TransformConfig::default(), 1025),
+        (boxed(100, 100, Fit::Cover), 512),
+    ] {
+        let output = tiled(config, OutputFormat::Png, size);
+        let result = try_encode(&source, vec![output]).await;
+        assert!(matches!(result, Err(Error::InvalidConfig(_))), "{size}");
+    }
+}
+
 // ------------------------------------------------------------ fingerprint
 
 /// These values are in the names of stored files. If one of them changes, every
@@ -1225,6 +1401,7 @@ fn fingerprints_are_fixed() {
             transform: config(text),
             format,
             quality,
+            tiles: None,
         })
     };
     use OutputFormat::{Jpeg, Png, Webp};
@@ -1278,6 +1455,22 @@ fn fingerprints_are_fixed() {
         assert_eq!(print(text, Webp, Some(75)), variants[9], "{text}");
     }
     assert_eq!(print("{}", Webp, None), variants[1]);
+
+    let tiles = |text: &str, format, size| {
+        fingerprint(&Output {
+            transform: config(text),
+            format,
+            quality: None,
+            tiles: Some(size),
+        })
+    };
+    let variants = [
+        tiles("{}", Webp, 512),
+        tiles("{}", Webp, 256),
+        tiles("{}", Jpeg, 512),
+        tiles(r#"{"width": 800}"#, Webp, 512),
+    ];
+    assert_eq!(variants, ["c7302a0a", "fb44f095", "d43e6bec", "84bed029"]);
 }
 
 const EXPECTED: [&str; 14] = [

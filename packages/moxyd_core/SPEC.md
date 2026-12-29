@@ -73,8 +73,16 @@ pub struct Unread { pub max_size: u64, pub idle_timeout: Duration }
 #[non_exhaustive]
 pub enum MediaInfo {
     File,
-    Image { width: u32, height: u32, variants: Vec<UploadedVariant> },   // name and formats
+    Image { width: u32, height: u32, variants: Vec<UploadedVariant> },
 }
+
+pub struct UploadedVariant {
+    pub name: String,
+    pub formats: Vec<OutputFormat>,       // in order of preference
+    pub tiles: Option<TilesInfo>,         // None: one image
+}
+
+pub struct TilesInfo { pub size: u32, pub max_zoom: u32, pub width: u32, pub height: u32 }
 
 pub struct Found;
 
@@ -128,7 +136,7 @@ pub struct CoreLimits {
     pub upload_memory: u64,               // 256MiB
     /// Encoded originals in memory that are read for variants.
     pub source_memory: u64,               // 256MiB
-    /// Uploads of files at once.
+    /// Uploads of files at once, and of TIFF.
     pub file_uploads: usize,              // 32
     /// Longest wait of a request for a missing variant.
     pub variant_wait: Duration,           // 50s
@@ -139,6 +147,7 @@ pub struct CoreLimits {
     /// Longest upload of an image, because it is held in memory. Files have none.
     pub image_upload_timeout: Duration,   // 5m
     /// Longest read or write of one image file. Then its memory is given back.
+    /// One second more for every MiB, so that large files have a chance.
     pub image_storage_timeout: Duration,  // 60s
 }
 
@@ -172,8 +181,8 @@ pub struct Files {
 }
 
 pub struct Images {
-    pub max_size: u64,
-    pub max_pixels: u64,
+    pub max_size: SourceLimit,            // one value for every source format
+    pub max_pixels: SourceLimit,
     pub variants: HashMap<String, Variant>,
 }
 
@@ -221,10 +230,24 @@ A variant without an explicit format gets the first of its formats that is in `a
 
 ### Variant
 
-1. Read its file. If it is there, that was all: **no `_meta`, two requests to S3**.
+1. Read its file. If it is there, that was all: **no `_meta`, one request to S3**.
 2. If not, load `_meta`, once per variant and only before generating it. It says whether the object exists (otherwise `NotFound`), the source format, the dimensions, `alpha` and `decode_memory`. So a format that is wrong or does not fit is found without reading the original.
 3. An explicit format that is not in the list for this source is `NotFound`. If the chosen format does not fit, the choice is made again without it, and step 1 is repeated with the new one. If the format was explicit, or none fits: `NotFound`. An image above `max_pixels`, because the limit was lowered after its upload, is `TooLarge`, also without reading the original.
 4. Generate it, section 6.
+
+### Tile
+
+`zoom@2_1_0.webp` is a tile of the variant `zoom` (root spec, section 5). `Variant` above applies to the file that has all tiles, except for reading it:
+
+1. If the file is being made or was just made, take the tile from memory. Whoever comes first starts the work, all others wait for it.
+2. Read the first 64 KiB of the file. They have the index; only above 16 000 tiles the rest of it is one more request. If the tile is in this part too, that was all.
+3. Find the tile in the index and read its bytes, from the same version of the file. If it was replaced in between, by another process that made the same tiles, start again with the index, up to 3 attempts in total.
+
+So a tile takes two requests to S3, one after the other, and one if it belongs to the small levels at the start. Indexes are not kept in memory: there are no caches. A tile outside of the image is `NotFound`. A damaged index is a `Storage` error.
+
+`zoom.json` describes the tiles. It needs only `_meta`, makes nothing, and is `NotFound` for a variant without tiles or if no format fits.
+
+### Another format than expected
 
 The result can have another format than `Found` expected. `Read::etag` is always right, so the proxy compares it once more.
 
@@ -241,6 +264,10 @@ The result can have another format than `Found` expected. `Read::etag` is always
 ```
 etag = base64url(first 16 bytes of SHA-256("<uuid>/<file name>"))
 ```
+
+For a tile, `/<z>_<x>_<y>` is added to the name of its file.
+
+The one of `zoom.json` is made of its content, so it needs `_meta`, also for a 304. That is one small request each time a viewer opens.
 
 It is a hash of the name, not of the content, so it needs no storage. A file name includes the fingerprint of all settings, and originals never change, so it is still a strong ETag. Because of the hash, clients do not see how files are named and cannot rely on it.
 
@@ -292,6 +319,21 @@ What a failure in step 3 means:
 - Outputs that failed with `Busy` go into the line of section 6 after the upload. They read the original from the storage again, so nothing is held while they wait. Otherwise 30 uploads at once would leave most previews to the first visitor.
 - If all variants are `lazy`, only the header was read. A damaged image is then noticed at the first request of a variant.
 
+### TIFF
+
+A scan can have hundreds of megabytes. So it is not collected, but stored first and checked then:
+
+1. Read the first bytes. If it is a TIFF, take one of `file_uploads`, as for a file. If none is free: `Busy`.
+2. Stream it into `_orig`. Count the size and compute SHA-256.
+3. Read the description of the image back from the storage, in parts of 64 KiB. It is often at the end of the file, so it cannot be read on the way.
+4. Check format and `max_pixels`. If anything is wrong, delete the object.
+5. Mark the token as used, and write `_meta`.
+
+- Nobody sees an object before step 5, because it exists only with `_meta`.
+- **Variants with `sync` and `default_sync` are made right after the answer.** They go into the line of section 6 and read the original from the storage. Who asks for one earlier waits for it. So damaged pixels are not noticed at the upload. Every request for a variant of such an image then reads the original again, until the object is deleted: failures are not remembered.
+- `upload_memory` and `image_upload_timeout` do not apply, because nothing is held in memory. `upload_idle_timeout` does.
+- All TIFF files take this way, also small ones, so that there is only one.
+
 ### Both
 
 - `_meta` is always last: an object exists only if it has one.
@@ -310,13 +352,16 @@ A table in this crate: name for the config, MIME type, extension, signature. Ima
 3. Look for the file once more. A slow answer that there is none can be older than the end of another generation, and then all the work would be done twice.
 4. Take memory for the whole original, section 7, and read `_orig` completely.
 5. `ImageProcessor::process_at` with this one output.
-6. Give the encoded bytes to everyone who waits, and write them to the storage at the same time, for at most `image_storage_timeout`. Nobody waits for the write, and if it fails, it is only logged.
+6. Give the encoded bytes to everyone who waits, and let them go on first: encrypting a large file does not pause. Then write it to the storage, for at most `image_storage_timeout`. Nobody waits for the write, and if it fails, it is only logged.
 7. Remove the entry from the map after the write, so that a request in between does not start again.
 
 **The line.** A page with 60 new images asks for all of them at once, and browsers do not repeat an `<img>` after a 503.
 
 - Who waits in the line holds nothing: no memory, no original, no place in the queue of `moxyd_image`. So it cannot block anything, and may be long: `max_waiting_variants`. Beyond that it is `Busy` at once.
 - First come, first served: a turn, then a place in the queue of `moxyd_image` (`ImageProcessor::place`), then memory. There are `max_jobs + 1` turns, so the next original is already read while an image is processed.
+- **One file with tiles at a time.** Cutting them can take minutes, and a few scans would take all turns and all memory. The others wait before they get a turn.
+- **One very large original at a time,** which is one that needs more than half of `source_memory`. A second one would wait there for the first, and every small original behind it too. Only until it is decoded.
+- The order is always tiles, large original, turn, so nobody can wait in a circle.
 - If `moxyd_image` is `Busy` all the same, because uploads took its memory, the generation waits again, up to 5 attempts in total.
 - A request waits at most `variant_wait`, then it is `Busy`. The generation itself goes on.
 
@@ -334,14 +379,14 @@ A table in this crate: name for the config, MIME type, extension, signature. Ima
 | Decoded pixels and encoded results | `image_processing.max_memory`, in `moxyd_image` |
 | Images being uploaded | `upload_memory` |
 | Originals read for variants | `source_memory` |
-| Files being uploaded | `file_uploads` × one part of a multipart upload (5 MiB), in `moxyd_storage` |
+| Files and TIFF being uploaded | `file_uploads` × one part of a multipart upload (5 MiB), in `moxyd_storage` |
 
 - Two limits for images, so that uploads can never stop anyone from reading: 13 clients that announce 20 MiB each and then send nothing take all of `upload_memory`.
 - Both are semaphores. The permit is attached to the bytes and is returned when the last copy is dropped, never earlier, as in `moxyd_image`.
 - If the size is known (`Content-Length`, or the size of `_orig`), all of it is taken at once. Otherwise it grows with the data, in steps of 256 KiB, or by what is left if that is enough for the data at hand.
 - **No upload waits for it.** If it is not enough, the upload fails with `Busy`. Many uploads that wait for each other while holding a part could never finish.
 - A generation waits, because it takes the memory of the whole original at once and holds none before.
-- Both must be at least the largest `images.max_size`, otherwise such an image could never be uploaded or read. `Core::new` checks this.
+- `source_memory` must be at least the largest `images.max_size`, and `upload_memory` the largest one except TIFF. Otherwise such an image could never be read or uploaded. `Core::new` checks this.
 
 ## 8. `_meta`
 
@@ -419,7 +464,8 @@ src/
   upload/      files, images, tokens that work once
   tests/       section 13
 tests/
-  memory.rs    slow storage, with a counting allocator
+  memory.rs       slow storage, with a counting allocator
+  memory_tiff.rs  a TIFF that is larger than all memory it may take
 ```
 
 ## 13. Tests
@@ -433,6 +479,9 @@ With a filesystem storage in a temporary folder, a storage that can be made slow
 - **Formats:** the table of source formats × `accepted` × lists; `etag()` is `None` exactly when the choice depends on the source; WebP above 16383 pixels.
 - **A heavy variant:** `small` and a full-size `full` with `[webp, jpeg]`, both `sync`, and a low `max_job_memory` that only JPEG fits. The upload stores `small` and `full.jpeg`, and its response lists no `webp` for `full`. `full` with `Accept: image/webp` returns the stored JPEG without reading `_orig`; `full.webp` is `NotFound`. With a higher limit after a restart, the same object is served as WebP.
 - **Upload:** limits to the byte, with and without an announced size; a lower limit in the token; types; a client that goes away before and after the last byte; a failure of each write; nothing or everything is left.
+- **Tiles:** the numbers of requests of section 4, with and without encryption; a file that is replaced in between; a damaged one; 60 requests for tiles of an image without tiles make them once; tiles outside of the image; `zoom` without a tile; `zoom.json`.
+- **The line:** an ordinary variant is ready while several images with tiles wait, and before the second of two very large originals. `shutdown` ends all of these waits. The answer comes before the write begins.
+- **TIFF:** too large, damaged or not supported leaves nothing; every write that fails; a connection that breaks; a token that works once; variants after the answer. The memory does not grow with the size of the file.
 - **Tokens that work once:** repeated after success, by another process too, without reading the body or writing anything; after a broken connection, a failed write and a lost answer; 20 uploads at once and two processes leave one object; a crash between using the token and `_meta`. A token without `once` stores something every time.
 - **One generation:** 100 requests at once decode once. All of them go away: the variant is stored. An error reaches all, and the next request tries again.
 - **The line:** 60 requests for 60 missing variants with a small queue are all answered. 30 uploads at once: a moment later all variants are stored. More than `max_waiting_variants`, and longer than `variant_wait`, are `Busy`.

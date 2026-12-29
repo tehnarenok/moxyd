@@ -13,7 +13,7 @@ It puts together [`moxyd_auth`](../moxyd_auth/), [`moxyd_storage`](../moxyd_stor
 
 ```sh
 cargo test -p moxyd_core
-cargo test -p moxyd_core --features internals --test memory   # does the memory stay within the limits?
+cargo test -p moxyd_core --features internals --test memory --test memory_tiff   # does the memory stay within the limits?
 ```
 
 More: [specification](SPEC.md).
